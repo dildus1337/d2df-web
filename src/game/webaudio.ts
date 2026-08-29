@@ -7,7 +7,7 @@
  * XM   — jsxm FastTracker player (menu + map music)
  */
 
-import { getXMPlayer, type XMPlayerApi } from "./xm-player";
+import { ensureXMPlayer, getXMPlayer, type XMPlayerApi } from "./xm-player";
 
 type Kind = "wav" | "ogg" | "xm" | "unknown";
 
@@ -186,7 +186,7 @@ export class WebAudio {
         this.log("resume failed: " + (e instanceof Error ? e.message : String(e)));
       }
     }
-    const xm = getXMPlayer();
+    const xm = await ensureXMPlayer();
     if (xm && this.ctx) {
       xm.audioctx = this.ctx;
       xm.destination = this.master ?? this.ctx.destination;
@@ -195,6 +195,8 @@ export class WebAudio {
       } catch (e) {
         this.log("xm init: " + (e instanceof Error ? e.message : String(e)));
       }
+    } else {
+      this.log("xm player not loaded — map music will be silent");
     }
   }
 
@@ -373,7 +375,10 @@ export class WebAudio {
 
   private startXm(ch: Chan, sample: Sample): boolean {
     const xm = getXMPlayer();
-    if (!xm || !this.ctx || !this.master) return false;
+    if (!xm || !this.ctx || !this.master) {
+      this.log("xm play skipped (player=" + (xm ? "yes" : "no") + ")");
+      return false;
+    }
     if (this.xmChan && this.xmChan !== ch.id) {
       const prev = this.chans.get(this.xmChan);
       if (prev) {

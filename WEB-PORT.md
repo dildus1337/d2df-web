@@ -532,12 +532,14 @@ Doom2DF --like-win --rw-dir / --con-stdout --no-fbo
 | `RIFF....WAVE` | SFX (в основном PCM 8-bit 11025 Hz mono) | синхронный парсер → `AudioBufferSourceNode` |
 | `OggS` | ROUNDMUS, огнемёт | `decodeAudioData` (очередь play, если ещё не готово) |
 | `ID3` / MPEG frame | редкие MP3 в пакетах | тот же `decodeAudioData` |
-| `Extended Module: ` | музыка меню и карт (D2DMUS в `standart.WAD`) | jsxm (FastTracker 2, MIT, `src/game/vendor/xm.js`) |
+| `Extended Module: ` | музыка меню и карт (D2DMUS в `standart.WAD`) | jsxm (FastTracker 2, MIT) |
 | `MThd` | MIDI (редкие карты) | молчит — нет soundfont |
 
-jsxm — IIFE с неявными глобалами (`row = []`). Vite бандлит как ES-модуль
-(strict), поэтому `row` нужно объявить через `var`, иначе
-`ReferenceError: row is not defined` и музыка не стартует.
+jsxm **не бандлится**. `package.json` держит `"sideEffects": false`, и Vite
+в production выкидывает ESM-`import "./xm.js"` без экспортов — в dev-превью
+музыка есть, по задеплоенной ссылке остаются только WAV/OGG. Файлы лежат в
+[public/game/jsxm/](public/game/jsxm/) и грузятся классическим `<script>`
+после клика Play (не strict, не tree-shake).
 
 Один XM одновременно (как в оригинале: `gMusic` один). SFX микшируются
 параллельно, лимит `gMaxSimSounds` (по умолчанию 8 на один ID).
@@ -853,8 +855,10 @@ t.setKeys([]);
 17. **AudioContext только в клике Play.** Создать/resume до `D2DF_Start`, иначе
     autoplay policy глушит и музыку, и SFX. `decodeAudioData` без running
     context тоже бесполезен для WAV-парсера (`createBuffer`).
-18. **jsxm + strict.** `row = []` без `var` падает в ES-модуле. Объявить
-    локально. Комментарии Pascal вида `(* ... (snd.*) *)` закрывают `*)`
+18. **jsxm не через бандлер.** `"sideEffects": false` выкидывает IIFE из
+    production — по ссылке будут SFX без музыки. Класть в `public/game/jsxm/`
+    и грузить `<script>`. `row = []` без `var` падает в ES-модуле, если всё
+    же бандлить. Комментарии Pascal вида `(* ... (snd.*) *)` закрывают `*)`
     слишком рано — не ставить `*)` внутри `(* *)`.
 
 ---

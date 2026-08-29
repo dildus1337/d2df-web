@@ -925,9 +925,9 @@ function init() {
     player.gainNode = gainNode;
   }
   if (player.audioctx.createScriptProcessor === undefined) {
-    jsNode = player.audioctx.createJavaScriptNode(4096, 0, 2);
+    jsNode = player.audioctx.createJavaScriptNode(4096, 2, 2);
   } else {
-    jsNode = player.audioctx.createScriptProcessor(4096, 0, 2);
+    jsNode = player.audioctx.createScriptProcessor(4096, 2, 2);
   }
   jsNode.onaudioprocess = audio_cb;
   try { gainNode.disconnect(); } catch (e) {}
