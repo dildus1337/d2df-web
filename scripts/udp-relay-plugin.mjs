@@ -34,7 +34,7 @@ export function udpRelayPlugin() {
         httpServer.on("upgrade", (req, socket, head) => {
           const path = (req.url || "").split("?")[0];
           if (path !== "/net/udp") return;
-          wss.handleUpgrade(req, socket, head, (ws) => relay.onWs(ws));
+          wss.handleUpgrade(req, socket, head, (ws) => relay.onWs(ws, req.url));
         });
       }
       console.log("[udp-relay] mounted on /net (HTTP) and /net/udp (WS)");

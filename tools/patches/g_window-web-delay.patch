@@ -38,5 +38,15 @@
 #     exit;   { always — do not create a host for an empty list }
 #   end;
 #
-# JS-side belt: host_create / socket_create must NOT sock.open().
-# Open only from send() or recv(wait>0).
+#
+# 4) g_netmaster.pas CheckLocalServers
+# LAN broadcast is useless in a browser. The 500ms nonblocking recv spin
+# blocked the tab after a failed master fetch.
+#
+# {$IFDEF USE_WEB}
+#   Exit;
+# {$ENDIF}
+# at the start of CheckLocalServers.
+#
+# JS: WS must attach to the HTTP session (?id=). Never create a second UDP
+# socket on upgrade. send() always HTTP. WELL_KNOWN IPs for dfms/dfms2.

@@ -18,6 +18,12 @@ const OP_SEND = 0x01;
 const OP_CLOSE = 0x02;
 const OP_RECV = 0x03;
 
+/** Official D2DF masters — skip DNS if the relay resolve is blocked. */
+const WELL_KNOWN: Record<string, number> = {
+  "dfms.doom2d.org": ((46 << 24) | (30 << 16) | (41 << 8) | 71) >>> 0,
+  "dfms2.doom2d.org": ((45 << 24) | (151 << 16) | (30 << 8) | 91) >>> 0,
+};
+
 export type Datagram = { host: number; port: number; data: Uint8Array };
 
 function relayOrigin(): string {
@@ -28,14 +34,17 @@ function relayOrigin(): string {
   return window.location.origin;
 }
 
-function wsUrl(): string {
+function wsUrl(sessionId = 0): string {
   const origin = relayOrigin();
-  if (origin.startsWith("https:")) return origin.replace(/^https:/, "wss:") + "/net/udp";
-  if (origin.startsWith("http:")) return origin.replace(/^http:/, "ws:") + "/net/udp";
-  if (typeof window !== "undefined" && window.location.protocol === "https:") {
-    return `wss://${window.location.host}/net/udp`;
+  let base: string;
+  if (origin.startsWith("https:")) base = origin.replace(/^https:/, "wss:") + "/net/udp";
+  else if (origin.startsWith("http:")) base = origin.replace(/^http:/, "ws:") + "/net/udp";
+  else if (typeof window !== "undefined" && window.location.protocol === "https:") {
+    base = `wss://${window.location.host}/net/udp`;
+  } else {
+    base = `ws://${typeof window !== "undefined" ? window.location.host : "localhost:8080"}/net/udp`;
   }
-  return `ws://${typeof window !== "undefined" ? window.location.host : "localhost:8080"}/net/udp`;
+  return sessionId ? `${base}?id=${sessionId}` : base;
 }
 
 function encodeSend(host: number, port: number, payload: Uint8Array): Uint8Array {
@@ -75,11 +84,12 @@ function xhrBytes(xhr: XMLHttpRequest): Uint8Array {
   return out;
 }
 
-function syncXHR(method: string, url: string, body?: Uint8Array | null, timeoutMs = 0): Uint8Array {
+function syncXHR(method: string, url: string, body?: Uint8Array | null, _timeoutMs = 0): Uint8Array {
   const xhr = new XMLHttpRequest();
   xhr.open(method, url, false);
   xhr.overrideMimeType("text/plain; charset=x-user-defined");
-  if (timeoutMs > 0) xhr.timeout = timeoutMs + 400;
+  // Do NOT set xhr.timeout: sync XHR in a document throws InvalidAccessError
+  // and recv(wait>0) returned empty — master list always failed.
   if (body && body.length) {
     xhr.setRequestHeader("content-type", "application/octet-stream");
     const copy = body.slice();
@@ -109,7 +119,7 @@ export class RelayDatagramSocket {
   private ws: WebSocket | null = null;
   private incoming: Datagram[] = [];
   private origin: string;
-  stats = { sent: 0, recv: 0, poll: 0, ws: false, open: false };
+  stats = { sent: 0, recv: 0, poll: 0, ws: false, open: false, lastError: "" };
 
   constructor() {
     this.origin = relayOrigin();
@@ -126,6 +136,7 @@ export class RelayDatagramSocket {
       this.attachWs();
       return true;
     } catch (err) {
+      this.stats.lastError = String(err);
       console.warn("[udp-relay] open failed", err);
       return false;
     }
@@ -133,7 +144,7 @@ export class RelayDatagramSocket {
 
   private attachWs() {
     try {
-      const ws = new WebSocket(wsUrl());
+      const ws = new WebSocket(wsUrl(this.id));
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
         this.stats.ws = true;
@@ -198,44 +209,34 @@ export class RelayDatagramSocket {
   send(host: number, port: number, payload: Uint8Array): number {
     if (!this.id && !this.open()) return -1;
     const frame = encodeSend(host >>> 0, port & 0xffff, payload);
-    const ws = this.ws;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(frame);
-        this.stats.sent++;
-        return payload.length;
-      } catch {
-        /* fall through */
-      }
-    }
+    // Always HTTP. WS used to be a *second* UDP socket (server created a
+    // new session on upgrade), so CONNECT went out one port and the list
+    // GET / VERIFY reply arrived on another — masterserver looked down.
     try {
       syncXHR("POST", `${this.origin}/net/send/${this.id}`, frame);
       this.stats.sent++;
       return payload.length;
     } catch (err) {
+      this.stats.lastError = String(err);
       console.warn("[udp-relay] send", err);
       return -1;
     }
   }
 
   recv(waitMs = 0): Datagram | null {
-    if (waitMs <= 0) {
-      if (this.incoming.length) {
-        this.stats.recv++;
-        return this.incoming.shift()!;
-      }
-      return null;
+    if (this.incoming.length) {
+      this.stats.recv++;
+      return this.incoming.shift()!;
     }
+    if (waitMs <= 0) return null;
     if (!this.id && !this.open()) return null;
-    this.incoming.length = 0;
     const wait = Math.max(1, Math.min(1000, waitMs | 0));
     try {
       this.stats.poll++;
       const raw = syncXHR("GET", `${this.origin}/net/recv/${this.id}?wait=${wait}`, null, wait);
-      const frames = decodeFrames(raw);
-      for (const f of frames) this.incoming.push(f);
-    } catch {
-      /* empty */
+      for (const f of decodeFrames(raw)) this.incoming.push(f);
+    } catch (err) {
+      this.stats.lastError = String(err);
     }
     if (this.incoming.length) {
       this.stats.recv++;
@@ -247,6 +248,8 @@ export class RelayDatagramSocket {
   resolve(hostname: string): number {
     const dotted = parseIPv4(hostname);
     if (dotted !== null) return dotted;
+    const known = WELL_KNOWN[hostname.trim().toLowerCase()];
+    if (known) return known >>> 0;
     try {
       const r = syncJSON("GET", `${this.origin}/net/resolve?host=${encodeURIComponent(hostname)}`) as {
         bytes?: number[];
@@ -260,6 +263,7 @@ export class RelayDatagramSocket {
         ) >>> 0;
       }
     } catch (err) {
+      this.stats.lastError = String(err);
       console.warn("[udp-relay] resolve", hostname, err);
     }
     return 0;

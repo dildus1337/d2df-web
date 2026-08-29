@@ -196,6 +196,18 @@ export class ENetBridge {
   private lastPacket: Uint8Array | null = null;
   stats = { hosts: 0, events: 0, datagrams: 0 };
 
+  snapshot() {
+    const socks: { sent: number; recv: number; poll: number; ws: boolean; open: boolean; lastError: string }[] = [];
+    for (const h of this.hosts.values()) socks.push({ ...h.sock.stats });
+    for (const s of this.sockets.values()) socks.push({ ...s.stats });
+    return {
+      hosts: this.hosts.size,
+      events: this.stats.events,
+      datagrams: this.stats.datagrams,
+      socks,
+    };
+  }
+
   constructor(mem: () => WebAssembly.Memory) {
     this.mem = mem;
   }
@@ -1046,7 +1058,7 @@ export class ENetBridge {
       socket_receive: (sockId: number, addrPtr: number, bufsPtr: number, bufCount: number): number => {
         const sock = this.sockets.get(sockId | 0);
         if (!sock) return -1;
-        const dg = sock.recv(0);
+        const dg = sock.recv(20);
         if (!dg) return 0;
         if (addrPtr) this.writeAddress(addrPtr, dg.host, dg.port);
         const v = this.view();

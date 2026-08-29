@@ -390,6 +390,14 @@ create/destroy. JS `host_create` делал sync `POST /net/open`, destroy —
    `fetch(..., keepalive)`, не sync XHR.
 3. `recv(0)` по-прежнему только очередь WebSocket.
 
+**WS не создаёт вторую UDP-сессию.** Раньше `onWs` всегда делал `createSession()`:
+CONNECT уходил с HTTP-сокета, ответ VERIFY — на другой порт. Мастер «молчал»,
+список серверов: «Could not connect to masterserver.» Теперь WS цепляется к
+уже открытой HTTP-сессии (`/net/udp?id=N` и hello `{v:1,id}`). `send()` всегда
+идёт HTTP. `recv(wait>0)` не затирает очередь. IP мастеров
+`dfms.doom2d.org` / `dfms2.doom2d.org` зашиты, если DNS/resolve недоступен.
+LAN-scan (`CheckLocalServers`) на WEB выключен — 500 мс спин без UDP.
+
 #### Мультиплеер: JS ENet 1.3 + UDP-релей
 
 Браузер не шлёт UDP. Нативный сервер D2DF говорит только ENet 1.3.17 / порт
@@ -421,9 +429,10 @@ CLOSE [0xDF][0x01][0x02]
 ```
 
 HTTP: `POST /net/open`, `POST /net/send/:id`, `GET /net/recv/:id?wait=ms`,
-`GET /net/resolve?host=`, `POST /net/close/:id`. WS `/net/udp` — только для
-отправки (приём всегда sync XHR: Pascal крутится в `g_Net_Connect` /
-скачивании карты и не возвращается в event loop, `onmessage` не стреляет).
+`GET /net/resolve?host=`, `POST /net/close/:id`. WS `/net/udp?id=` — только
+приём в rAF (send всегда HTTP: Pascal в `g_Net_Slist_Fetch` /
+`g_Net_Connect` не отдаёт event loop, `onmessage` не стреляет).
+WS close не убивает HTTP-сессию.
 
 Dev: Vite-плагин [scripts/udp-relay-plugin.mjs](scripts/udp-relay-plugin.mjs)
 вешает релей на `:8080`. Прод (Vercel): serverless UDP не умеет, запускайте
@@ -1032,6 +1041,9 @@ t.setKeys([]);
     **синхронный** `XMLHttpRequest` на `/net/recv?wait=` (`timeout>0`).
     `responseType = arraybuffer` на sync XHR в Chrome запрещён:
     `overrideMimeType` + `responseText` → байты.
+    **`xhr.timeout` на sync XHR в document кидает InvalidAccessError** —
+    `recv(wait>0)` глотал исключение и список серверов всегда был пустой.
+    Таймаут только серверный (`?wait=`).
     **Нельзя** ставить `sys_Delay` на каждый `ProcessLoading`: загрузка MAP01
     зовёт его сотни раз и Play зависает. Delay только если `NetHost <> nil`.
     В игровом цикле (`timeout=0`) только очередь WebSocket, без sync XHR.
@@ -1039,6 +1051,10 @@ t.setKeys([]);
     пустом `mlist` создавал и убивал host каждый кадр — десятки sync POST
     `/net/open`+`/net/close`. Локально они дешёвые (~7 мс), через превью-прокси
     Play замирает. Open только из `send` / `recv(wait>0)`.
+    **WS upgrade не должен звать `createSession()`.** Иначе CONNECT и GET
+    списка серверов уходят с разных UDP-портов, мастер не отвечает,
+    «Could not connect to masterserver.» Цеплять WS к HTTP-сессии (`?id=`).
+    `send()` — только HTTP. LAN-scan на WEB выключен.
 24. **Vercel ≠ UDP.** Релей — долгий Node-процесс. В Grok-превью он на
     том же `:8080`. На опубликованной ссылке задайте `VITE_UDP_RELAY`.
 

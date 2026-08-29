@@ -284,7 +284,7 @@ export class Doom2DFEngine {
       playerX: () => this.exp?.D2DF_PlayerX() ?? 0,
       audio: () => this.audio.stats,
       tex: () => this.gles.texStats,
-      net: () => this.enet.stats,
+      net: () => this.enet.snapshot(),
     };
   }
 

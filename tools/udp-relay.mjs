@@ -309,26 +309,45 @@ export function createRelay() {
   }
 
   /**
-   * Attach a browser WebSocket to a new (or existing) session.
+   * Attach a browser WebSocket to an existing HTTP session (`?id=` or hello
+   * `{v:1,id}`). Never create a second UDP socket — that split CONNECT/GET
+   * across source ports and the master never answered the list query.
+   *
+   * WS close detaches only; HTTP owns session lifetime.
+   *
    * @param {import("ws").WebSocket} ws
+   * @param {string} [reqUrl]
    */
-  function onWs(ws) {
-    const sess = createSession();
-    if (!sess) {
-      ws.close(1013, "too many sessions");
-      return;
+  function onWs(ws, reqUrl) {
+    let sess = null;
+    try {
+      const u = new URL(reqUrl || "/net/udp", "http://relay.local");
+      const id = Number(u.searchParams.get("id") || 0);
+      if (id) sess = sessions.get(id) || null;
+    } catch {
+      /* ignore */
     }
-    sess.ws = ws;
+    if (sess) sess.ws = ws;
+
+    function attach(id) {
+      const found = sessions.get(Number(id));
+      if (!found) return null;
+      found.ws = ws;
+      return found;
+    }
+
     ws.on("message", (data, isBinary) => {
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
       if (!isBinary) {
         try {
-          JSON.parse(buf.toString("utf8"));
+          const hello = JSON.parse(buf.toString("utf8"));
+          if (hello && hello.id) sess = attach(hello.id) || sess;
         } catch {
-          /* ignore hello */
+          /* ignore */
         }
         return;
       }
+      if (!sess) return;
       const frame = decodeFrame(buf);
       if (!frame) return;
       if (frame.op === OP_CLOSE) {
@@ -342,8 +361,12 @@ export function createRelay() {
       }
       if (frame.op === OP_SEND) sendTo(sess, frame.host, frame.port, Buffer.from(frame.payload));
     });
-    ws.on("close", () => closeSession(sess.id));
-    ws.on("error", () => closeSession(sess.id));
+    ws.on("close", () => {
+      if (sess && sess.ws === ws) sess.ws = null;
+    });
+    ws.on("error", () => {
+      if (sess && sess.ws === ws) sess.ws = null;
+    });
   }
 
   // idle reap
