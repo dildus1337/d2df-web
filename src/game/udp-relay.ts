@@ -10,6 +10,11 @@
  * host_create must NOT open a session. g_Net_Slist_Pulse creates and
  * destroys an ENet host every tick when the master list is empty; a sync
  * POST /net/open there freezes Play through the preview proxy.
+ *
+ * After join, the engine sends player pos every tick. Sync POST /net/send
+ * on that path freezes the in-game frame through the preview proxy.
+ * WS now attaches to the same UDP session (`?id=`), so in-game send is WS.
+ * HTTP send remains the fallback until the socket is OPEN (first CONNECT).
  */
 
 const MAGIC = 0xdf;
@@ -119,7 +124,16 @@ export class RelayDatagramSocket {
   private ws: WebSocket | null = null;
   private incoming: Datagram[] = [];
   private origin: string;
-  stats = { sent: 0, recv: 0, poll: 0, ws: false, open: false, lastError: "" };
+  stats = {
+    sent: 0,
+    recv: 0,
+    poll: 0,
+    ws: false,
+    open: false,
+    lastError: "",
+    wsSent: 0,
+    httpSent: 0,
+  };
 
   constructor() {
     this.origin = relayOrigin();
@@ -209,12 +223,23 @@ export class RelayDatagramSocket {
   send(host: number, port: number, payload: Uint8Array): number {
     if (!this.id && !this.open()) return -1;
     const frame = encodeSend(host >>> 0, port & 0xffff, payload);
-    // Always HTTP. WS used to be a *second* UDP socket (server created a
-    // new session on upgrade), so CONNECT went out one port and the list
-    // GET / VERIFY reply arrived on another — masterserver looked down.
+    const ws = this.ws;
+    // Same UDP session as HTTP (`?id=`). In-game ticks send pos every frame;
+    // sync XHR through the preview proxy freezes the joined map.
+    if (this.stats.ws && ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(frame);
+        this.stats.sent++;
+        this.stats.wsSent++;
+        return payload.length;
+      } catch (err) {
+        this.stats.lastError = String(err);
+      }
+    }
     try {
       syncXHR("POST", `${this.origin}/net/send/${this.id}`, frame);
       this.stats.sent++;
+      this.stats.httpSent++;
       return payload.length;
     } catch (err) {
       this.stats.lastError = String(err);

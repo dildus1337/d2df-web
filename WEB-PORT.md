@@ -293,6 +293,13 @@ repeat until ProcessMessage();   { обычный десктопный цикл 
 
 JS дальше сам дергает `ProcessMessage` через `D2DF_Tick`.
 
+4. После блокирующего `g_Game_StartClient` (секунды handshake + WAD)
+   `Time_Delta` равен всей этой паузе. Без сброса `ProcessMessage` делает
+   `t := Time_Delta div UPS_INTERVAL` сотни `Update()` в одном Tick —
+   каждый шлёт позицию sync HTTP, rAF стоит, карта замирает (игрок висит
+   на лифте). На WEB: `ResetTimer()` сразу после
+   `NET: Connection successful`, и `if t > 4 then t := 4`.
+
 #### `src/game/g_system.pas` / `g_touch.pas`
 
 Подключение инклудов по аналогии с SDL:
@@ -393,8 +400,11 @@ create/destroy. JS `host_create` делал sync `POST /net/open`, destroy —
 **WS не создаёт вторую UDP-сессию.** Раньше `onWs` всегда делал `createSession()`:
 CONNECT уходил с HTTP-сокета, ответ VERIFY — на другой порт. Мастер «молчал»,
 список серверов: «Could not connect to masterserver.» Теперь WS цепляется к
-уже открытой HTTP-сессии (`/net/udp?id=N` и hello `{v:1,id}`). `send()` всегда
-идёт HTTP. `recv(wait>0)` не затирает очередь. IP мастеров
+уже открытой HTTP-сессии (`/net/udp?id=N` и hello `{v:1,id}`). **После join
+`send()` идёт по WebSocket** (позиция каждый тик; sync `POST /net/send`
+через превью-прокси замораживает карту). HTTP send — пока сокет не OPEN
+(первый CONNECT / скачивание, JS-поток занят). `recv(wait>0)` не затирает
+очередь. IP мастеров
 `dfms.doom2d.org` / `dfms2.doom2d.org` зашиты, если DNS/resolve недоступен.
 LAN-scan (`CheckLocalServers`) на WEB выключен — 500 мс спин без UDP.
 
@@ -429,9 +439,9 @@ CLOSE [0xDF][0x01][0x02]
 ```
 
 HTTP: `POST /net/open`, `POST /net/send/:id`, `GET /net/recv/:id?wait=ms`,
-`GET /net/resolve?host=`, `POST /net/close/:id`. WS `/net/udp?id=` — только
-приём в rAF (send всегда HTTP: Pascal в `g_Net_Slist_Fetch` /
-`g_Net_Connect` не отдаёт event loop, `onmessage` не стреляет).
+`GET /net/resolve?host=`, `POST /net/close/:id`. WS `/net/udp?id=` — приём
+в rAF и **send в игре** (после OPEN). Пока сокет CONNECTING, send падает
+в HTTP: Pascal в `g_Net_Connect` / скачивании карты не отдаёт event loop.
 WS close не убивает HTTP-сессию.
 
 Dev: Vite-плагин [scripts/udp-relay-plugin.mjs](scripts/udp-relay-plugin.mjs)
@@ -1059,7 +1069,11 @@ t.setKeys([]);
     **WS upgrade не должен звать `createSession()`.** Иначе CONNECT и GET
     списка серверов уходят с разных UDP-портов, мастер не отвечает,
     «Could not connect to masterserver.» Цеплять WS к HTTP-сессии (`?id=`).
-    `send()` — только HTTP. LAN-scan на WEB выключен.
+    **После join send — по WebSocket.** Каждый тик уходит позиция игрока;
+    sync `POST /net/send` через превью-прокси замораживает уже загруженную
+    карту (кадр есть, персонаж висит). HTTP send только пока WS не OPEN
+    (первый CONNECT). Recv в rAF — очередь WS; в блокирующих циклах —
+    HTTP long-poll. LAN-scan на WEB выключен.
 25. **Join ≠ hash error.** `I_NET_ERR_HASH` («Your WAD is different from
     server's!») часто **не** про несовпадение файла. После `NET_MSG_INFO`
     движок зовёт `g_Res_DownloadMapWAD`, который **раньше** сразу слал
@@ -1072,6 +1086,17 @@ t.setKeys([]);
     `inReliable` (иначе `DONE` после 8 КБ-чанков не доходит).
     `ensureDir(/maps/downloads)` + `/wads/downloads`. Релей
     `MAX_PAYLOAD` = 65535, не 4096.
+26. **Join ≠ живая карта.** После «Player joined» кадр карты есть, но стоит:
+    `StartClient` блокирует JS на секунды, `ProcessMessage` догоняет
+    `Time_Delta/28ms` сотнями `Update()` в том же Tick. WS `onopen` не
+    успевает, send идёт sync HTTP, полный стейт с сервера приходит пакетом
+    с `dataLen` больше буфера → `RangeError` в `SEND_RELIABLE`/`Uint8Array`,
+    `D2DF_Tick` бросает, старый цикл ставил `running=false` и **убивал rAF**.
+    На WEB: `ResetTimer` после connect, `t := min(t, 4)`, clamp длины
+    ENet-пейлоадов, склейка фрагментов с clamp (без `RangeError`),
+    `MSize=0` обрывает `HandlePacket` (иначе «unknown message ID: 0»
+    крутится вечно), `handleDatagram` в try/catch, Tick логирует
+    ошибку и **продолжает rAF**.
 24. **Vercel ≠ UDP.** Релей — долгий Node-процесс. В Grok-превью он на
     том же `:8080`. На опубликованной ссылке задайте `VITE_UDP_RELAY`.
 

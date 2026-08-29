@@ -31,7 +31,17 @@ export type ControlsProbe = {
 declare global {
   interface Window {
     __controlsTest?: ControlsProbe;
-    __d2df?: { logs: () => string[]; draws: () => number; playerX: () => number; audio?: () => unknown; tex?: () => unknown; net?: () => unknown };
+    __d2df?: {
+      logs: () => string[];
+      draws: () => number;
+      playerX: () => number;
+      audio?: () => unknown;
+      tex?: () => unknown;
+      net?: () => unknown;
+      lastError?: () => string;
+      lastCalls?: () => string[];
+      running?: () => boolean;
+    };
   }
 }
 
@@ -272,9 +282,11 @@ export class Doom2DFEngine {
       try {
         this.exp.D2DF_Tick();
       } catch (e) {
-        this.running = false;
-        console.error(e);
-        return;
+        const extra = ((this as unknown as { lastCalls?: string[] }).lastCalls ?? []).slice(-16).join(" ← ");
+        const msg = e instanceof Error ? e.message : String(e);
+        (this as unknown as { lastTickError?: string }).lastTickError = msg + " @ " + extra;
+        console.error("[d2df] tick", e, extra);
+        // A single net/GL throw must not freeze the joined map.
       }
       this.raf = requestAnimationFrame(loop);
     };
@@ -287,6 +299,9 @@ export class Doom2DFEngine {
       audio: () => this.audio.stats,
       tex: () => this.gles.texStats,
       net: () => this.enet.snapshot(),
+      lastError: () => (this as unknown as { lastTickError?: string }).lastTickError ?? "",
+      lastCalls: () => ((this as unknown as { lastCalls?: string[] }).lastCalls ?? []).slice(-24),
+      running: () => this.running,
     };
   }
 

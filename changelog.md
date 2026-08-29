@@ -8,7 +8,29 @@
 
 ## Unreleased
 
+### Исправлено — зависание после входа на сервер
+
+- Join проходил (карта, HUD, `PLAYER####`), но кадр стоял: персонаж висел
+  на лифте, WASD не работали. Две причины.
+- **Догон тиков.** `g_Game_StartClient` блокирует поток на секунды
+  (handshake + WAD). Следующий `ProcessMessage` считал
+  `t := Time_Delta / 28ms` (сотни) и крутил `Update()` в том же Tick.
+  Каждый апдейт слал позицию sync `POST /net/send`; через превью-прокси
+  это замораживает rAF, WebSocket не открывается. На WEB после
+  `NET: Connection successful` вызывается `ResetTimer()`, а догон
+  ограничен `t <= 4`.
+- **Мусор после full-state.** Первый большой стейт с сервера — ENet-фрагменты.
+  Сборка через `Uint8Array.set` за концом буфера кидала `RangeError`;
+  нулевой префикс `MSize` в `g_Net_Client_HandlePacket` крутил
+  «unknown message ID: 0» бесконечно (Tick не возвращался). Теперь
+  длины пейлоадов режутся по остатку, фрагменты склеиваются с clamp,
+  `MSize=0` на WEB обрывает разбор, Tick логирует ошибку и **кадры
+  продолжаются**.
+- Локальный поиск карты смотрит и `maps/megawads/` (`AllMapDirs`), не только
+  `maps/` — иначе COOP с `doom2d.wad` не находил `Doom2D.WAD`.
+
 ### Исправлено — «Your WAD is different from server's!»
+
 
 - Вход на нативные серверы (Smolensk DM: `CTF2_NFK.dfz`, MD5 совпадает с
   комплектом в `public/game/maps/`) падал: `g_Res_DownloadMapWAD` сначала
@@ -28,7 +50,7 @@
 
 - «Could not connect to masterserver»: релей на WS-upgrade создавал **второй**
   UDP-сокет. CONNECT шёл с HTTP-сессии, ответ мастера — на другую. Теперь WS
-  цепляется к той же сессии (`?id=`), send только HTTP.
+  цепляется к той же сессии (`?id=`), send по WS после OPEN (HTTP — запас).
 - `xhr.timeout` на синхронном XHR в браузере бросает `InvalidAccessError` —
   long-poll к мастеру никогда не ждал ответ. Таймаут только на сервере (`?wait=`).
 - IP `dfms.doom2d.org` (46.30.41.71:25665) зашит — список не зависит от DNS.

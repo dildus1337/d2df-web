@@ -25,6 +25,7 @@ const CMD = {
 const CMD_SIZE = [0, 8, 48, 44, 8, 4, 6, 8, 24, 8, 12, 16, 24];
 const FLAG_ACK = 0x80;
 const HDR_SENT_TIME = 0x8000;
+const HDR_COMPRESSED = 0x4000;
 const SESSION_MASK = 0x3000;
 const SESSION_SHIFT = 12;
 const PEER_ID_MASK = 0x0fff;
@@ -161,6 +162,9 @@ function advanceReliable(peer: Peer, chId: number, relSeq: number) {
   if (relSeq === expected) {
     ch.inReliable = relSeq;
   } else {
+    // Fragments occupy consecutive seqs; DONE/next reliable after a burst
+    // must see inReliable at the last fragment. Jumping is how map
+    // download finds NTF_SERVER_DONE after 8 KB chunks.
     const ahead = (relSeq - ch.inReliable) & 0xffff;
     if (ahead > 0 && ahead < 4096) ch.inReliable = relSeq;
   }
@@ -200,6 +204,19 @@ function cmdType(command: number): number {
   return command & 0x0f;
 }
 
+const MAX_PACKET = 4 * 1024 * 1024;
+const MAX_FRAGS = 2048;
+
+function safeBytes(view: DataView, start: number, len: number): Uint8Array | null {
+  if (!Number.isFinite(len) || len < 0 || start < 0) return null;
+  if (start + len > view.byteLength) return null;
+  try {
+    return new Uint8Array(view.buffer, view.byteOffset + start, len);
+  } catch {
+    return null;
+  }
+}
+
 function writeCmdHeader(v: DataView, off: number, command: number, channel: number, seq: number): number {
   v.setUint8(off, command);
   v.setUint8(off + 1, channel);
@@ -220,7 +237,7 @@ export class ENetBridge {
   stats = { hosts: 0, events: 0, datagrams: 0, lastSendCh: -1, lastSendOk: 1, channelCount: 0 };
 
   snapshot() {
-    const socks: { sent: number; recv: number; poll: number; ws: boolean; open: boolean; lastError: string }[] = [];
+    const socks: Record<string, string | number | boolean>[] = [];
     for (const h of this.hosts.values()) socks.push({ ...h.sock.stats });
     for (const s of this.sockets.values()) socks.push({ ...s.stats });
     let channelCount = 0;
@@ -503,6 +520,7 @@ export class ENetBridge {
   }
 
   private deliver(host: Host, peer: Peer, channel: number, payload: Uint8Array) {
+    if (!payload.length) return;
     host.events.push({ kind: EV_RECEIVE, peer: peer.index, channel, data: payload });
   }
 
@@ -528,30 +546,36 @@ export class ENetBridge {
     offset: number,
     slice: Uint8Array,
   ) {
+    if (total <= 0 || total > MAX_PACKET) return;
+    if (fragCount <= 0 || fragCount > MAX_FRAGS) return;
+    if (fragNum >= fragCount) return;
     let buf = peer.fragments.get(startSeq);
     if (!buf) {
       buf = { total, count: fragCount, received: 0, chunks: Array(fragCount).fill(null), channel };
       peer.fragments.set(startSeq, buf);
     }
+    if (buf.total !== total || buf.count !== fragCount) return;
     if (!buf.chunks[fragNum]) {
       buf.chunks[fragNum] = slice;
       buf.received++;
     }
-    if (buf.received >= buf.count) {
-      const assembled = new Uint8Array(buf.total);
-      for (let i = 0; i < buf.count; i++) {
-        const c = buf.chunks[i];
-        if (!c) return;
-      }
-      let o = 0;
-      for (let i = 0; i < buf.count; i++) {
-        const c = buf.chunks[i]!;
-        assembled.set(c, o);
-        o += c.length;
-      }
-      peer.fragments.delete(startSeq);
-      this.deliver(host, peer, channel, assembled);
+    if (buf.received < buf.count) return;
+    for (let i = 0; i < buf.count; i++) {
+      if (!buf.chunks[i]) return;
     }
+    // Concatenate in fragment-index order. Clamp so sum>total cannot
+    // RangeError (that used to kill the joined map's rAF).
+    const assembled = new Uint8Array(buf.total);
+    let o = 0;
+    for (let i = 0; i < buf.count; i++) {
+      const c = buf.chunks[i]!;
+      const n = Math.min(c.length, assembled.length - o);
+      if (n <= 0) break;
+      assembled.set(c.subarray(0, n), o);
+      o += n;
+    }
+    peer.fragments.delete(startSeq);
+    this.deliver(host, peer, channel, assembled.subarray(0, Math.max(o, 1)).slice());
   }
 
   private handleCommand(
@@ -628,8 +652,10 @@ export class ENetBridge {
     }
 
     if (type === CMD.SEND_RELIABLE) {
+      if (bodyOff + 6 > body.byteLength) return 0;
       const dataLen = body.getUint16(bodyOff + 4);
-      const payload = new Uint8Array(body.buffer, body.byteOffset + bodyOff + 6, dataLen);
+      const payload = safeBytes(body, bodyOff + 6, dataLen);
+      if (!payload) return 0;
       if (needsAck) this.queueAck(peer, hdr.channel, hdr.relSeq, sentTime);
       const ch = ensureChannel(peer, hdr.channel);
       if (!ch) return size + dataLen;
@@ -648,30 +674,36 @@ export class ENetBridge {
     }
 
     if (type === CMD.SEND_UNRELIABLE) {
+      if (bodyOff + 8 > body.byteLength) return 0;
       const dataLen = body.getUint16(bodyOff + 6);
-      const payload = new Uint8Array(body.buffer, body.byteOffset + bodyOff + 8, dataLen);
+      const payload = safeBytes(body, bodyOff + 8, dataLen);
+      if (!payload) return 0;
       this.deliver(host, peer, hdr.channel, payload.slice());
       return size + dataLen;
     }
 
     if (type === CMD.SEND_UNSEQUENCED) {
+      if (bodyOff + 8 > body.byteLength) return 0;
       const dataLen = body.getUint16(bodyOff + 6);
-      const payload = new Uint8Array(body.buffer, body.byteOffset + bodyOff + 8, dataLen);
+      const payload = safeBytes(body, bodyOff + 8, dataLen);
+      if (!payload) return 0;
       this.deliver(host, peer, hdr.channel, payload.slice());
       return size + dataLen;
     }
 
     if (type === CMD.SEND_FRAGMENT || type === CMD.SEND_UNRELIABLE_FRAGMENT) {
+      if (bodyOff + 24 > body.byteLength) return 0;
       const startSeq = body.getUint16(bodyOff + 4);
       const dataLen = body.getUint16(bodyOff + 6);
       const fragCount = body.getUint32(bodyOff + 8);
       const fragNum = body.getUint32(bodyOff + 12);
       const total = body.getUint32(bodyOff + 16);
       const offset = body.getUint32(bodyOff + 20);
-      const slice = new Uint8Array(body.buffer, body.byteOffset + bodyOff + 24, dataLen).slice();
+      const slice = safeBytes(body, bodyOff + 24, dataLen);
+      if (!slice) return 0;
       if (needsAck) this.queueAck(peer, hdr.channel, hdr.relSeq, sentTime);
       advanceReliable(peer, hdr.channel, hdr.relSeq);
-      this.handleFragment(host, peer, hdr.channel, startSeq, fragNum, fragCount, total, offset, slice);
+      this.handleFragment(host, peer, hdr.channel, startSeq, fragNum, fragCount, total, offset, slice.slice());
       this.drainIncoming(host, peer, hdr.channel);
       return size + dataLen;
     }
@@ -680,9 +712,21 @@ export class ENetBridge {
   }
 
   private handleDatagram(host: Host, fromHost: number, fromPort: number, data: Uint8Array) {
+    try {
+      this.handleDatagramInner(host, fromHost, fromPort, data);
+    } catch (err) {
+      console.warn("[enet] datagram", err);
+    }
+  }
+
+  private handleDatagramInner(host: Host, fromHost: number, fromPort: number, data: Uint8Array) {
     if (data.length < 2) return;
     const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const peerIDField = v.getUint16(0);
+    if (peerIDField & HDR_COMPRESSED) {
+      console.warn("[enet] compressed datagram (no range coder) len", data.length);
+      return;
+    }
     const hasTime = (peerIDField & HDR_SENT_TIME) !== 0;
     let off = hasTime ? 4 : 2;
     const sentTime = hasTime ? v.getUint16(2) : 0;
@@ -917,7 +961,8 @@ export class ENetBridge {
           return -1;
         }
         this.stats.lastSendOk = 1;
-        const payload = this.heap().slice(dataPtr >>> 0, (dataPtr >>> 0) + (dataLen >>> 0));
+        const n = Math.min(dataLen >>> 0, MAX_PACKET);
+        const payload = this.heap().slice(dataPtr >>> 0, (dataPtr >>> 0) + n);
         const reliable = (flags & PACKET_RELIABLE) !== 0;
         const mtuPayload = Math.max(64, peer.mtu - 32);
 
