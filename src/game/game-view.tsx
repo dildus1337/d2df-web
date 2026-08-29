@@ -74,16 +74,18 @@ export function GameView() {
   const play = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
-    try {
-      engine.start();
-      setPhase("running");
-      window.setTimeout(() => setHint(false), 6000);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const tail = engine.logs.slice(-16).join("\n");
-      setError(tail ? `${msg}\n\n${tail}` : msg);
-      setPhase("error");
-    }
+    void (async () => {
+      try {
+        await engine.start();
+        setPhase("running");
+        window.setTimeout(() => setHint(false), 6000);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const tail = engine.logs.slice(-16).join("\n");
+        setError(tail ? `${msg}\n\n${tail}` : msg);
+        setPhase("error");
+      }
+    })();
   }, []);
 
   const onTouch = useCallback((code: string, down: boolean) => {

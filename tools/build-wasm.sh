@@ -60,7 +60,7 @@ fi
 GAME_FLAGS=(
   -Twasip1
   -dUSE_WEB
-  -dDISABLE_SOUND
+  -dUSE_WEBSOUND
   -Fu"$RTL"
   -Fu"$EXTRA"
   -Fu"$SRC/shared"

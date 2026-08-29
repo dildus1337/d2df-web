@@ -2,7 +2,7 @@
 
 Это не клон и не «Rembo». В браузере крутится **оригинальный движок Doom2D Forever**
 (FreePascal / SDL2 / OpenGL), скомпилированный в `wasm32-wasip1`. JavaScript только
-хостит WASM: файловая система, GLES1 поверх WebGL и игровой цикл.
+хостит WASM: файловая система, GLES1 поверх WebGL, Web Audio и игровой цикл.
 
 Документ фиксирует **что было сделано, зачем, какими инструментами**, и даёт
 **пошаговое руководство**, по которому человек может повторить порт самостоятельно.
@@ -22,7 +22,7 @@ Doom2D Forever — модульный движок. Уже есть сменны
 | Система (окно, время, ввод) | `USE_SDL`, `USE_SDL2`, `USE_SYSSTUB` | `USE_WEB` → [src/game/web/system.inc](vendor/Doom2D-Forever/src/game/web/system.inc) |
 | Рендер | `USE_OPENGL`, `USE_GLES1`, `USE_GLSTUB` | `USE_GLWEB` → [src/nogl/noGLWEB.inc](vendor/Doom2D-Forever/src/nogl/noGLWEB.inc) |
 | Ввод | SDL2 scancodes / stub IK_* | stub IK_* (`e_input_stub.inc`) |
-| Звук | FMOD / OpenAL / SDL_mixer | `DISABLE_SOUND` |
+| Звук | FMOD / OpenAL / SDL_mixer | `USE_WEBSOUND` → [e_sound_web.inc](vendor/Doom2D-Forever/src/engine/e_sound_web.inc) + [webaudio.ts](src/game/webaudio.ts) |
 | Сеть | ENet (нативный `.so`/`.dll`) | макрос без `external` + Pascal-заглушки всех `enet_*` |
 
 Игра рисует immediate-mode OpenGL (`glBegin(GL_QUADS)` / `glVertex2f` / `glEnd`).
@@ -49,7 +49,7 @@ WebGL этого не умеет. Паскалевский слой `noGLWEB` с
 │                                                                 │
 │  1. fetch /game/manifest.json + WAD + Doom2DF.wasm              │
 │  2. WasiFs.putFile(...)  — in-memory VFS                        │
-│  3. WebAssembly.instantiate(imports: wasi + gl + web)           │
+│  3. WebAssembly.instantiate(imports: wasi + gl + web + snd)     │
 │  4. exports._initialize()     ← reactor, не _start              │
 │  5. exports.D2DF_Start()      ← Main + StartSingle(MAP01)       │
 │  6. requestAnimationFrame → D2DF_Tick()                         │
@@ -68,7 +68,7 @@ WebGL этого не умеет. Паскалевский слой `noGLWEB` с
                ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │  FreePascal  wasm32-wasip1  library Doom2DF                     │
-│  -dUSE_WEB -dDISABLE_SOUND                                      │
+│  -dUSE_WEB -dUSE_WEBSOUND                                       │
 │  Main → PerformExecution → g_Game_StartSingle(DOOM2D.WAD:\MAP01)│
 │  каждый кадр: ProcessMessage() = Update + Draw                  │
 └─────────────────────────────────────────────────────────────────┘
@@ -140,7 +140,7 @@ p.write_text(t, encoding="latin-1")
 ```pascal
 {$IFDEF USE_WEB}
   {$DEFINE USE_GLWEB}
-  {$DEFINE DISABLE_SOUND}
+  {$DEFINE USE_WEBSOUND}
   {$UNDEF USE_SDL}
   {$UNDEF USE_SDL2}
   {$UNDEF USE_SYSSTUB}
@@ -149,13 +149,19 @@ p.write_text(t, encoding="latin-1")
   {$UNDEF USE_GLSTUB}
   {$UNDEF ENABLE_HOLMES}
   {$UNDEF USE_MINIUPNPC}
+  {$UNDEF USE_SOUNDSTUB}
+  {$UNDEF USE_SDLMIXER}
+  {$UNDEF USE_FMOD}
+  {$UNDEF USE_OPENAL}
 {$ENDIF}
 ```
 
-Плюс проверки «ровно один системный драйвер» и «ровно один рендер-драйвер»,
-чтобы `USE_GLWEB` не конфликтовал с GLES1/GL/STUB.
+Плюс проверки «ровно один системный драйвер», «ровно один рендер-драйвер» и
+«ровно один звуковой драйвер», чтобы `USE_GLWEB` / `USE_WEBSOUND` не конфликтовали
+с GLES1/GL/STUB и FMOD/OpenAL/SDL_mixer.
 
-Зачем: один флаг `-dUSE_WEB` выключает SDL, OpenGL desktop, Holmes, miniupnpc, звук.
+Зачем: один флаг `-dUSE_WEB` выключает SDL, OpenGL desktop, Holmes, miniupnpc и
+нативные звуковые бэкенды, но **включает** `ENABLE_SOUND` через `USE_WEBSOUND`.
 
 #### `src/nogl/noGLWEB.inc` — GLES1-импорты + эмуляция `glBegin`
 
@@ -400,6 +406,33 @@ end;
 `USE_ASM` только при `CPUX86`. На wasm32 ассемблерные копипасты x86 — ошибка
 компиляции.
 
+#### `src/engine/e_sound.pas` + `src/engine/e_sound_web.inc`
+
+Новый драйвер рядом с FMOD/OpenAL/SDL_mixer/stub:
+
+```pascal
+{$ELSEIF DEFINED(USE_WEBSOUND)}
+  {$I e_sound_web.inc}
+```
+
+`e_sound_web.inc` — тонкий трамплин. Все `e_LoadSoundMem` / `e_PlaySound*` /
+`TBasicSound.RawPlay` зовут WASM-импорты модуля `snd` (`cdecl; external 'snd'`).
+Декодирование и микшер живут в JS. Буфер из WAD копируется в JS сразу, затем
+Pascal делает `FreeMem` — WASM-память можно освобождать.
+
+Сигнатуры (wasm types):
+
+| импорт | тип |
+|--------|-----|
+| `init` | `() -> i32` |
+| `load` | `(id, ptr, len, isMusic, loop: i32) -> i32` |
+| `play` | `(id: i32, pan: f32, volume: f32, posMs: i32, loop: i32) -> i32` |
+| `stop` / `pause` / `set_volume` / `set_pan` / `mute` / `set_position` | канал `i32` |
+| `nrefs` | `(id: i32) -> i32` — сколько голосов звука ещё играет (`gMaxSimSounds`) |
+| `update` | сбор закончившихся каналов каждый кадр из `e_SoundUpdate` |
+
+`Single` в FPC wasm32 — это `f32` (`0x7d`), не i32.
+
 ---
 
 ## 5. JS-хост (то, чего в Pascal нет)
@@ -410,9 +443,11 @@ end;
 |------|------|
 | [wasi.ts](src/game/wasi.ts) | WASI preview1 + in-memory FS |
 | [gles1.ts](src/game/gles1.ts) | GLES1 фиксированный пайплайн → WebGL |
-| [engine.ts](src/game/engine.ts) | загрузка, instantiate, rAF, ввод, проба A/D |
+| [webaudio.ts](src/game/webaudio.ts) | модуль импорта `snd`: WAV / OGG / MP3 / XM |
+| [xm-player.ts](src/game/xm-player.ts) | обёртка jsxm (FastTracker 2) |
+| [engine.ts](src/game/engine.ts) | загрузка, instantiate, rAF, ввод, проба A/D, unlock AudioContext |
 | [keys.ts](src/game/keys.ts) | `event.code` → `IK_*` |
-| [game-view.tsx](src/game/game-view.tsx) | Play-оверлей, CSS-скейл канваса |
+| [game-view.tsx](src/game/game-view.tsx) | Play-оверлей (жест → `audio.unlock()`), CSS-скейл канваса |
 | [touch-pad.tsx](src/game/touch-pad.tsx) | кнопки A/D/W/S/Space/H/J/Esc |
 
 ### 5.1 WASI (`wasi.ts`) — критичные детали
@@ -474,14 +509,41 @@ Doom2DF --like-win --rw-dir / --con-stdout --no-fbo
 
 1. Скачать `manifest.json`, все файлы параллельно (6 воркеров), WASM.
 2. `wasi.putFile('/'+path, bytes)`.
-3. `instantiate({ wasi_snapshot_preview1, gl, web })`.
+3. `instantiate({ wasi_snapshot_preview1, gl, web, snd })`.
 4. Обёртка импортов: `web.now_ms` **всегда** возвращает `bigint`
    (`i64` ABI). Обычный `number` → trap.
 5. `_initialize()` — initialization всех Pascal-юнитов.
-6. По клику Play: `D2DF_Start()` затем rAF → `D2DF_Tick()`.
-7. `window.__controlsTest = { getYaw, getSpeed, setKeys }` —
+6. По клику Play **синхронно в том же жесте**:
+   `await audio.unlock()` (`new AudioContext()` + `resume()`), затем
+   `D2DF_Start()`. Init грузит WAV/OGG/XM и сразу зовёт `gMusic.Play()`.
+   Без unlock в жесте браузер глушит звук (autoplay policy).
+7. rAF → `D2DF_Tick()` (внутри `e_SoundUpdate` → `snd.update`).
+8. `window.__controlsTest = { getYaw, getSpeed, setKeys }` —
    проба A=влево / D=вправо. Для 2D `getYaw = -playerX`, чтобы
    канонический тест «A увеличивает yaw» выполнялся.
+9. `window.__d2df.audio()` — счётчики loads/plays и лог `[snd]`.
+
+### 5.3 Звук (`webaudio.ts` + jsxm)
+
+Форматы в WAD:
+
+| magic | что | как играем |
+|-------|-----|------------|
+| `RIFF....WAVE` | SFX (в основном PCM 8-bit 11025 Hz mono) | синхронный парсер → `AudioBufferSourceNode` |
+| `OggS` | ROUNDMUS, огнемёт | `decodeAudioData` (очередь play, если ещё не готово) |
+| `ID3` / MPEG frame | редкие MP3 в пакетах | тот же `decodeAudioData` |
+| `Extended Module: ` | музыка меню и карт (D2DMUS в `standart.WAD`) | jsxm (FastTracker 2, MIT, `src/game/vendor/xm.js`) |
+| `MThd` | MIDI (редкие карты) | молчит — нет soundfont |
+
+jsxm — IIFE с неявными глобалами (`row = []`). Vite бандлит как ES-модуль
+(strict), поэтому `row` нужно объявить через `var`, иначе
+`ReferenceError: row is not defined` и музыка не стартует.
+
+Один XM одновременно (как в оригинале: `gMusic` один). SFX микшируются
+параллельно, лимит `gMaxSimSounds` (по умолчанию 8 на один ID).
+
+Pan FMOD `-1..1` → `StereoPannerNode`. Volume `0..1` → `GainNode`.
+`gSoundLevel=75`, `gMusicLevel=65` из `g_Options_SetDefault`.
 
 ---
 
@@ -577,7 +639,7 @@ make all CPU_TARGET=wasm32 OS_TARGET=wasip1 FPC=$(pwd)/compiler/ppcx64
 ppcrosswasm32
   -Twasip1
   -dUSE_WEB
-  -dDISABLE_SOUND
+  -dUSE_WEBSOUND
   -Fu <rtl/wasm32-wasip1>
   -Fu <fpc-wasm-units>
   -Fu src/{shared,nogl,engine,game,sfs,lib/enet,lib/vampimg,...}
@@ -788,6 +850,12 @@ t.setKeys([]);
     `ENet-Pascal/enet.pp` нужны отказ от `WinSock2`/`BaseUnix` и тела всех
     `enet_*`. Иначе «Can't find unit BaseUnix» или undefined reference.
 16. **Не путать с doom2d-rembo.** Другой код, другие WAD.
+17. **AudioContext только в клике Play.** Создать/resume до `D2DF_Start`, иначе
+    autoplay policy глушит и музыку, и SFX. `decodeAudioData` без running
+    context тоже бесполезен для WAV-парсера (`createBuffer`).
+18. **jsxm + strict.** `row = []` без `var` падает в ES-модуле. Объявить
+    локально. Комментарии Pascal вида `(* ... (snd.*) *)` закрывают `*)`
+    слишком рано — не ставить `*)` внутри `(* *)`.
 
 ---
 
@@ -795,7 +863,7 @@ t.setKeys([]);
 
 | Подсистема | Статус | Почему |
 |------------|--------|--------|
-| Звук (FMOD / OpenAL / SDL_mixer) | выключен `DISABLE_SOUND` | нативные `.so`, декодирование; можно позже через WebAudio |
+| Звук (FMOD / OpenAL / SDL_mixer) | заменён `USE_WEBSOUND` | нативные `.so`; Web Audio играет WAV/OGG/MP3/XM. MIDI (`MThd`) молчит |
 | Сеть ENet | заглушки всех `enet_*` (макрос + тела в сабмодуле) | нет UDP из браузера без прокси; одиночная кампания работает |
 | Holmes (in-game editor UI) | выключен | тянет SDL + FlexUI |
 | miniupnpc | выключен | нативный код |
@@ -832,12 +900,14 @@ src/lib/og/site.json       карточка «Doom2D Forever», цвет #C44A38
 ## 12. Контрольный список «готово»
 
 - [ ] `Doom2DF.wasm` экспортирует `_initialize` и все `D2DF_*`
-- [ ] импорты только `gl`, `wasi_snapshot_preview1`, `web.{now_ms,set_size}`
+- [ ] импорты `gl`, `wasi_snapshot_preview1`, `web.{now_ms,set_size}`, `snd.*`
 - [ ] после Play в логе нет `Can't create player`
 - [ ] `playerX ≠ 0`, draws растут
 - [ ] на канвасе виден MAP01 (коричневые стены, морпех, HUD)
 - [ ] A уменьшает X, D увеличивает X
 - [ ] мобильные кнопки жмут те же `IK_*`
 - [ ] повторная сборка после `rm -rf d2df-wasm-build` проходит
+- [ ] после Play: `__d2df.audio().loads > 0`, в логе `[snd] xm play "..."` (MAP01)
+- [ ] H (огонь) увеличивает `audio().plays`
 
 Если все пункты зелёные — в браузере крутится настоящий Doom2D Forever.

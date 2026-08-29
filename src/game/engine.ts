@@ -1,6 +1,7 @@
 import { GLES1 } from "./gles1";
 import { codeToIk } from "./keys";
 import { WasiExit, WasiFs } from "./wasi";
+import { WebAudio } from "./webaudio";
 
 export type LoadProgress = { loaded: number; total: number; label: string };
 
@@ -29,7 +30,7 @@ export type ControlsProbe = {
 declare global {
   interface Window {
     __controlsTest?: ControlsProbe;
-    __d2df?: { logs: () => string[]; draws: () => number; playerX: () => number };
+    __d2df?: { logs: () => string[]; draws: () => number; playerX: () => number; audio?: () => unknown };
   }
 }
 
@@ -70,6 +71,7 @@ export class Doom2DFEngine {
   private gl: WebGLRenderingContext | WebGL2RenderingContext;
   private gles: GLES1;
   private wasi: WasiFs;
+  private audio: WebAudio;
   private exp: Exports | null = null;
   private raf = 0;
   private running = false;
@@ -95,7 +97,9 @@ export class Doom2DFEngine {
     this.gl = gl;
     this.wasi = new WasiFs(GAME_ARGS, ["HOME=/", "USER=doom2d"]);
     this.gles = new GLES1(gl, () => this.exp!.memory);
+    this.audio = new WebAudio();
     this.wasi.attach(() => this.exp!.memory);
+    this.audio.attach(() => this.exp!.memory);
 
     this.keyDown = (e) => {
       if (e.repeat) return;
@@ -209,6 +213,7 @@ export class Doom2DFEngine {
         },
         new Set(["now_ms"]),
       ),
+      snd: wrapNs("snd", this.audio.imports() as unknown as WebAssembly.ModuleImports, new Set()),
     };
 
     const inst = await WebAssembly.instantiate(wasmBuf, imports);
@@ -224,8 +229,9 @@ export class Doom2DFEngine {
     }
   }
 
-  start() {
+  async start() {
     if (!this.exp) throw new Error("Engine not loaded");
+    await this.audio.unlock();
     try {
       this.exp.D2DF_Start();
     } catch (e) {
@@ -257,6 +263,7 @@ export class Doom2DFEngine {
       logs: () => this.wasi.logs.slice(),
       draws: () => this.gles.drawCalls,
       playerX: () => this.exp?.D2DF_PlayerX() ?? 0,
+      audio: () => this.audio.stats,
     };
   }
 
