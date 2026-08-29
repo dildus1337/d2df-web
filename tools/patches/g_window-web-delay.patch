@@ -1,10 +1,22 @@
-# Apply inside vendor/Doom2D-Forever (latin-1).
-# ProcessLoading: yield so WASM busy-loops can HTTP-poll the UDP relay.
---- a/src/game/g_window.pas
-+++ b/src/game/g_window.pas
-   if NetMode = NET_SERVER
-     then g_Net_Host_Update();
-+{$IFDEF USE_WEB}
-+  sys_Delay(16);
-+{$ENDIF}
- end;
+# WEB ProcessLoading must NOT sys_Delay on every call.
+# MAP01 load invokes ProcessLoading hundreds of times; a 16ms spin froze Play.
+# Yield only while a net host exists (connect / wad download).
+#
+# Apply inside vendor/Doom2D-Forever (latin-1). Optional: the committed wasm
+# already includes this if you rebuild after the patch.
+#
+# g_window.pas ProcessLoading, after g_Net_Host_Update:
+#
+# {$IFDEF USE_WEB}
+#   if NetHost <> nil then
+#     sys_Delay(16);
+# {$ENDIF}
+#
+# g_net.pas g_Net_Connect inner loop (WASM holds the JS thread, so poll with
+# a 16ms timeout instead of 0 — that is a sync HTTP long-poll on the relay):
+#
+# {$IFDEF USE_WEB}
+#     while (enet_host_service(NetHost, @NetEvent, 16) > 0) do
+# {$ELSE}
+#     while (enet_host_service(NetHost, @NetEvent, 0) > 0) do
+# {$ENDIF}

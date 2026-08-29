@@ -1015,11 +1015,13 @@ t.setKeys([]);
 22. **`GL_CLAMP` (`0x2900`) в WebGL нет.** Мапить в `CLAMP_TO_EDGE`.
     `glTexParameterf` для wrap/filter — через тот же integer-маппинг.
 23. **WASM занят — WS молчит.** `g_Net_Connect` / скачивание карты крутятся
-    в Pascal и не возвращаются в JS event loop. Приём датаграмм — только
-    **синхронный** `XMLHttpRequest` на `/net/recv?wait=`. `responseType =
-    arraybuffer` на sync XHR в Chrome запрещён: `overrideMimeType` +
-    `responseText` → байты. `ProcessLoading` обязан `sys_Delay`, иначе
-    коннект долбит релей тысячами GET в секунду.
+    в Pascal и не возвращаются в JS event loop. Приём датаграмм там —
+    **синхронный** `XMLHttpRequest` на `/net/recv?wait=` (`timeout>0`).
+    `responseType = arraybuffer` на sync XHR в Chrome запрещён:
+    `overrideMimeType` + `responseText` → байты.
+    **Нельзя** ставить `sys_Delay` на каждый `ProcessLoading`: загрузка MAP01
+    зовёт его сотни раз и Play зависает. Delay только если `NetHost <> nil`.
+    В игровом цикле (`timeout=0`) только очередь WebSocket, без sync XHR.
 24. **Vercel ≠ UDP.** Релей — долгий Node-процесс. В Grok-превью он на
     том же `:8080`. На опубликованной ссылке задайте `VITE_UDP_RELAY`.
 

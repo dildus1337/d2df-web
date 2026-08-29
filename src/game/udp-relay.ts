@@ -1,8 +1,11 @@
 /** Browser side of the HTTP ↔ UDP datagram relay.
  *
- * Recv is always synchronous HTTP (so Pascal busy-loops in g_Net_Connect /
- * map download still see packets: WASM occupies the JS thread, WS onmessage
- * would never fire). Send prefers WebSocket when it is already open.
+ * Blocking Pascal loops (connect / map download) hold the JS thread, so
+ * WebSocket onmessage cannot run. Those paths pass timeout>0 into recv()
+ * and use synchronous HTTP long-poll.
+ *
+ * The live game loop returns to rAF every frame: recv(0) only drains the
+ * WebSocket queue and never does sync XHR (which froze startup/preview).
  */
 
 const MAGIC = 0xdf;
@@ -135,8 +138,17 @@ export class RelayDatagramSocket {
           /* ignore */
         }
       };
-      // Recv path is HTTP long-poll (WASM may be spinning). Ignore WS datagrams
-      // so they cannot duplicate packets already drained via /net/recv.
+      ws.onmessage = (ev) => {
+        try {
+          let bytes: Uint8Array;
+          if (ev.data instanceof ArrayBuffer) bytes = new Uint8Array(ev.data);
+          else if (ev.data instanceof Blob) return;
+          else return;
+          for (const f of decodeFrames(bytes)) this.incoming.push(f);
+        } catch {
+          /* ignore */
+        }
+      };
       ws.onclose = () => {
         this.stats.ws = false;
         this.ws = null;
@@ -200,12 +212,16 @@ export class RelayDatagramSocket {
   }
 
   recv(waitMs = 0): Datagram | null {
-    if (this.incoming.length) {
-      this.stats.recv++;
-      return this.incoming.shift()!;
+    if (waitMs <= 0) {
+      if (this.incoming.length) {
+        this.stats.recv++;
+        return this.incoming.shift()!;
+      }
+      return null;
     }
     if (!this.id && !this.open()) return null;
-    const wait = Math.max(0, Math.min(1000, waitMs | 0));
+    this.incoming.length = 0;
+    const wait = Math.max(1, Math.min(1000, waitMs | 0));
     try {
       this.stats.poll++;
       const raw = syncXHR("GET", `${this.origin}/net/recv/${this.id}?wait=${wait}`, null, wait);
@@ -254,15 +270,6 @@ export function parseIPv4(host: string): number | null {
   return ((a << 24) | (b << 16) | (c << 8) | d) >>> 0;
 }
 
-export function delayMs(ms: number, pump?: () => void) {
-  const until = Date.now() + Math.max(0, ms | 0);
-  while (Date.now() < until) {
-    pump?.();
-    const left = until - Date.now();
-    if (left <= 0) break;
-    const spin = Date.now() + Math.min(8, left);
-    while (Date.now() < spin) {
-      /* cap busy-loop poll rate */
-    }
-  }
+export function delayMs(_ms: number, _pump?: () => void) {
+  /* no-op: busy-waiting here froze Play (ProcessLoading x hundreds). */
 }

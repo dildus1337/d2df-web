@@ -19,9 +19,10 @@
   том же `:8080` (`/net/open|send|recv|resolve` и `ws /net/udp`).
   Vercel UDP не держит — для опубликованной ссылки нужен отдельный
   `node tools/udp-relay.mjs` и `VITE_UDP_RELAY`.
-- Recv идёт синхронным HTTP long-poll: Pascal в `g_Net_Connect` крутится в
-  WASM-потоке, `WebSocket.onmessage` там не доставляется.
-- `ProcessLoading` на WEB делает `sys_Delay(16)`, иначе коннект DOS-ит релей.
+- Recv в игровом цикле — очередь WebSocket (без sync XHR каждый кадр).
+  Блокирующие циклы (`g_Net_Connect`, скачивание карты) делают HTTP long-poll.
+- `ProcessLoading` **не** крутит `sys_Delay` на загрузке MAP01 — из-за этого
+  Play зависал. Yield только если уже есть `NetHost`.
 - Хостинг из браузера и LAN-broadcast сознательно не делались.
 
 ## 2026-08-29
