@@ -1,0 +1,38 @@
+{
+  "url": "http://127.0.0.1:8081/",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800,
+      "status": 200,
+      "title": "Doom2D Forever",
+      "hasCanvas": true,
+      "bodyTextLen": 214,
+      "bodyTextHash": "5f8c3ae8e729645a93fe29c0556269d95b395445c0145625e360ea5d77e00153",
+      "bodyTextPrefix": "FREEPASCAL · WEBASSEMBLY Doom2D Forever The original FreePascal ",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-built.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "status": 200,
+      "title": "Doom2D Forever",
+      "hasCanvas": true,
+      "bodyTextLen": 205,
+      "bodyTextHash": "2b188339cf889d0dcdb85d42d2e80d25da1811ef212f2e1c04d7978ff40aa9b5",
+      "bodyTextPrefix": "FREEPASCAL · WEBASSEMBLY Doom2D Forever The original FreePascal ",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-built-mobile.png"
+    }
+  },
+  "brandWarnings": [],
+  "authWarnings": [],
+  "verdictFile": "/workspace/screenshots/app-builder-built.json",
+  "divergesFromBaseline": false,
+  "baselineReasons": []
+}

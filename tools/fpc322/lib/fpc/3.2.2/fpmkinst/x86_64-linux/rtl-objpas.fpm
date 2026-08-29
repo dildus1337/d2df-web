@@ -1,0 +1,9 @@
+Name=rtl-objpas
+Version=3.2.2
+Checksum=1621168716
+CPU=x86_64
+OS=linux
+FPMakeOptions=-o -Ur -o -Xs -o -O2 -o -n -o -Cg -o -Fl/usr/lib/gcc/x86_64-linux-gnu/9 -o -dx86_64 -o -dRELEASE -o -XX -o -CX
+Depends=rtl
+NeedLibC=N
+FPMakeAddIn=N

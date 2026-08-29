@@ -1,0 +1,192 @@
+{
+  "files": [
+    {
+      "path": "data/banlist.txt",
+      "size": 0
+    },
+    {
+      "path": "data/botlist.txt",
+      "size": 2125
+    },
+    {
+      "path": "data/botnames.txt",
+      "size": 1608
+    },
+    {
+      "path": "data/game.WAD",
+      "size": 9075781
+    },
+    {
+      "path": "data/lang/editor.ru_RU.lng",
+      "size": 71660
+    },
+    {
+      "path": "data/models/Doomer.WAD",
+      "size": 241943
+    },
+    {
+      "path": "data/models/HARP.wad",
+      "size": 375311
+    },
+    {
+      "path": "data/models/HazMat.dfz",
+      "size": 85726
+    },
+    {
+      "path": "data/models/Predator.dfz",
+      "size": 495176
+    },
+    {
+      "path": "data/models/SS-Man.wad",
+      "size": 194598
+    },
+    {
+      "path": "data/models/UACcommandoB.wad",
+      "size": 589244
+    },
+    {
+      "path": "data/models/brave_doomer.dfz",
+      "size": 167684
+    },
+    {
+      "path": "maps/64DM.wad",
+      "size": 52243
+    },
+    {
+      "path": "maps/Base.wad",
+      "size": 88896
+    },
+    {
+      "path": "maps/BloodMP.dfz",
+      "size": 1295786
+    },
+    {
+      "path": "maps/Bloodlust.wad",
+      "size": 4955
+    },
+    {
+      "path": "maps/CTF1_NFK.wad",
+      "size": 32698
+    },
+    {
+      "path": "maps/CTF2_NFK.dfz",
+      "size": 47669
+    },
+    {
+      "path": "maps/Castle_CTF.wad",
+      "size": 67237
+    },
+    {
+      "path": "maps/Castlevania.wad",
+      "size": 511435
+    },
+    {
+      "path": "maps/Crossdark.wad",
+      "size": 2430
+    },
+    {
+      "path": "maps/DF_CTF_maps.wad",
+      "size": 24639
+    },
+    {
+      "path": "maps/DF_DM_maps.wad",
+      "size": 12395
+    },
+    {
+      "path": "maps/Darklab.dfz",
+      "size": 754940
+    },
+    {
+      "path": "maps/IDM.wad",
+      "size": 25092
+    },
+    {
+      "path": "maps/Lift.WAD",
+      "size": 1632
+    },
+    {
+      "path": "maps/MA.wad",
+      "size": 2915
+    },
+    {
+      "path": "maps/MEAT.WAD",
+      "size": 1740
+    },
+    {
+      "path": "maps/MegaDM.WAD",
+      "size": 2690
+    },
+    {
+      "path": "maps/Phobos.wad",
+      "size": 108466
+    },
+    {
+      "path": "maps/PrikolSoft.WAD",
+      "size": 17233
+    },
+    {
+      "path": "maps/PrikolSoft_CTF.wad",
+      "size": 34034
+    },
+    {
+      "path": "maps/Snikers.dfz",
+      "size": 2200812
+    },
+    {
+      "path": "maps/SuperDM.WAD",
+      "size": 3145
+    },
+    {
+      "path": "maps/SurMP.wad",
+      "size": 30174
+    },
+    {
+      "path": "maps/ZaDOOMka.WAD",
+      "size": 2130
+    },
+    {
+      "path": "maps/megawads/Bloodworks.wad",
+      "size": 66836
+    },
+    {
+      "path": "maps/megawads/D2D_TNG.wad",
+      "size": 52692
+    },
+    {
+      "path": "maps/megawads/Doom2D.WAD",
+      "size": 480069
+    },
+    {
+      "path": "maps/megawads/SKL_LD_E1.wad",
+      "size": 2264691
+    },
+    {
+      "path": "maps/megawads/Stupidity_Coop.wad",
+      "size": 81468
+    },
+    {
+      "path": "maps/megawads/Timewall.wad",
+      "size": 718822
+    },
+    {
+      "path": "maps/megawads/VETERAN.wad",
+      "size": 216464
+    },
+    {
+      "path": "maps/megawads/default.dfz",
+      "size": 993267
+    },
+    {
+      "path": "maps/megawads/makkad.wad",
+      "size": 448599
+    },
+    {
+      "path": "wads/shrshade.WAD",
+      "size": 21492
+    },
+    {
+      "path": "wads/standart.WAD",
+      "size": 4966885
+    }
+  ]
+}

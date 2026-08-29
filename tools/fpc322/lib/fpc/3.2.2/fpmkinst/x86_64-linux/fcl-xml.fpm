@@ -1,0 +1,9 @@
+Name=fcl-xml
+Version=3.2.2
+Checksum=1621168720
+CPU=x86_64
+OS=linux
+FPMakeOptions=-o -Ur -o -Xs -o -O2 -o -n -o -Cg -o -Fl/usr/lib/gcc/x86_64-linux-gnu/9 -o -dx86_64 -o -dRELEASE -o -XX -o -CX
+Depends=rtl,fcl-base|1621168717,iconvenc|1621168715
+NeedLibC=N
+FPMakeAddIn=N
