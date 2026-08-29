@@ -8,6 +8,18 @@
 
 ## Unreleased
 
+### Исправлено — зависание Play (мультиплеерный релей)
+
+- После первого фикса (`sys_Delay` в `ProcessLoading`) Play всё ещё замирал
+  в превью: `g_Net_Slist_Pulse` каждый кадр создавал ENet-host, JS сразу
+  делал sync `POST /net/open`, следующий кадр — `POST /net/close`. Локально
+  ~7 мс на запрос, через превью-прокси — зависон.
+- `host_create` / `socket_create` больше не открывают сессию релея.
+  UDP открывается только когда клиент реально коннектится (`send` /
+  `recv` с таймаутом). `close()` — асинхронный `fetch`, не sync XHR.
+- Pascal: пустой список мастеров в `g_Net_Slist_Pulse` больше не падает в
+  `enet_host_create` (всегда `exit`).
+
 ### Добавлено — мультиплеер (ветка `feature/multiplayer-enet-relay`)
 
 - Браузерный клиент говорит с **нативными серверами Doom2D Forever**

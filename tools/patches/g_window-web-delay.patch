@@ -1,22 +1,42 @@
-# WEB ProcessLoading must NOT sys_Delay on every call.
+# WEB freeze patches (latin-1). Apply inside vendor/Doom2D-Forever.
+# Incremental FPC hits ICE 200306067 — full-clean objdir before rebuild.
+#
+# ------------------------------------------------------------------
+# 1) g_window.pas ProcessLoading
 # MAP01 load invokes ProcessLoading hundreds of times; a 16ms spin froze Play.
 # Yield only while a net host exists (connect / wad download).
-#
-# Apply inside vendor/Doom2D-Forever (latin-1). Optional: the committed wasm
-# already includes this if you rebuild after the patch.
-#
-# g_window.pas ProcessLoading, after g_Net_Host_Update:
 #
 # {$IFDEF USE_WEB}
 #   if NetHost <> nil then
 #     sys_Delay(16);
 # {$ENDIF}
 #
-# g_net.pas g_Net_Connect inner loop (WASM holds the JS thread, so poll with
-# a 16ms timeout instead of 0 — that is a sync HTTP long-poll on the relay):
+# ------------------------------------------------------------------
+# 2) g_net.pas g_Net_Connect inner loop
+# WASM holds the JS thread, so poll with a 16ms timeout instead of 0 —
+# that is a sync HTTP long-poll on the relay:
 #
 # {$IFDEF USE_WEB}
 #     while (enet_host_service(NetHost, @NetEvent, 16) > 0) do
 # {$ELSE}
 #     while (enet_host_service(NetHost, @NetEvent, 0) > 0) do
 # {$ENDIF}
+#
+# ------------------------------------------------------------------
+# 3) g_netmaster.pas g_Net_Slist_Pulse
+# Empty mlist used to fall through to enet_host_create, then the next tick
+# destroyed the host. Every g_Game_Update tick = sync POST /net/open +
+# /net/close, which freezes Play through the preview proxy.
+#
+#   if (length(mlist) = 0) then
+#   begin
+#     if (NetMHost <> nil) then
+#     begin
+#       enet_host_destroy(NetMHost);
+#       NetMHost := nil;
+#     end;
+#     exit;   { always — do not create a host for an empty list }
+#   end;
+#
+# JS-side belt: host_create / socket_create must NOT sock.open().
+# Open only from send() or recv(wait>0).

@@ -6,6 +6,10 @@
  *
  * The live game loop returns to rAF every frame: recv(0) only drains the
  * WebSocket queue and never does sync XHR (which froze startup/preview).
+ *
+ * host_create must NOT open a session. g_Net_Slist_Pulse creates and
+ * destroys an ENet host every tick when the master list is empty; a sync
+ * POST /net/open there freezes Play through the preview proxy.
  */
 
 const MAGIC = 0xdf;
@@ -111,6 +115,7 @@ export class RelayDatagramSocket {
     this.origin = relayOrigin();
   }
 
+  /** Open a relay session. Call only from send / blocking recv — never from host_create. */
   open(): boolean {
     if (this.id) return true;
     try {
@@ -163,29 +168,31 @@ export class RelayDatagramSocket {
   }
 
   close() {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    const ws = this.ws;
+    this.ws = null;
+    if (ws && ws.readyState === WebSocket.OPEN) {
       try {
         const out = new Uint8Array(3);
         out[0] = MAGIC;
         out[1] = VER;
         out[2] = OP_CLOSE;
-        this.ws.send(out);
-        this.ws.close();
+        ws.send(out);
+        ws.close();
       } catch {
         /* ignore */
       }
     }
-    this.ws = null;
-    if (this.id) {
-      try {
-        syncXHR("POST", `${this.origin}/net/close/${this.id}`);
-      } catch {
-        /* ignore */
-      }
-    }
+    const id = this.id;
     this.id = 0;
     this.stats.open = false;
     this.incoming.length = 0;
+    if (!id) return;
+    // Teardown must not block rAF / Play. Pulse used to close every other tick.
+    try {
+      void fetch(`${this.origin}/net/close/${id}`, { method: "POST", keepalive: true }).catch(() => {});
+    } catch {
+      /* ignore */
+    }
   }
 
   send(host: number, port: number, payload: Uint8Array): number {

@@ -26,7 +26,7 @@ Doom2D Forever — модульный движок. Уже есть сменны
 | Рендер | `USE_OPENGL`, `USE_GLES1`, `USE_GLSTUB` | `USE_GLWEB` → [src/nogl/noGLWEB.inc](vendor/Doom2D-Forever/src/nogl/noGLWEB.inc) |
 | Ввод | SDL2 scancodes / stub IK_* | stub IK_* (`e_input_stub.inc`) |
 | Звук | FMOD / OpenAL / SDL_mixer | `USE_WEBSOUND` → [e_sound_web.inc](vendor/Doom2D-Forever/src/engine/e_sound_web.inc) + [webaudio.ts](src/game/webaudio.ts) |
-| Сеть | ENet (нативный `.so`/`.dll`) | `g_net.pas` без изменений + JS ENet 1.3 + UDP-relay |
+| Сеть | ENet (нативный `.so`/`.dll`) | `g_net.pas` + JS ENet 1.3 + UDP-relay; Pulse не открывает сессию в одиночке |
 
 Игра рисует immediate-mode OpenGL (`glBegin(GL_QUADS)` / `glVertex2f` / `glEnd`).
 WebGL этого не умеет. Паскалевский слой `noGLWEB` собирает квады в vertex arrays
@@ -374,8 +374,21 @@ JS дальше сам дергает `ProcessMessage` через `D2DF_Tick`.
    `peer^.address` — поэтому это не «ручки», а реальные записи.
 
 Готовый файл: [tools/patches/ENet-Pascal-enet.pp](tools/patches/ENet-Pascal-enet.pp)
-(скопировать в сабмодуль перед сборкой). Задержка в loading-цикле:
+(скопировать в сабмодуль перед сборкой). Задержка в loading-цикле и Pulse:
 [tools/patches/g_window-web-delay.patch](tools/patches/g_window-web-delay.patch).
+
+**Не открывать UDP-релей в `host_create`.** `g_Net_Slist_Pulse` зовётся каждый
+`g_Game_Update`. Если `mlist` пуст, старый код падал сквозь `if length=0` в
+`enet_host_create`, а на следующем тике `enet_host_destroy` — бесконечный
+create/destroy. JS `host_create` делал sync `POST /net/open`, destroy —
+`POST /net/close`. Через превью-прокси это зависало Play (~десятки XHR на
+кадр). Исправление:
+
+1. Pascal `g_netmaster.pas`: при пустом `mlist` всегда `exit` (не создавать host).
+2. JS: `host_create` / `socket_create` только выделяют сокет. `sock.open()` —
+   из `send()` и `recv(wait>0)` (коннект / скачивание карты). `close()` —
+   `fetch(..., keepalive)`, не sync XHR.
+3. `recv(0)` по-прежнему только очередь WebSocket.
 
 #### Мультиплеер: JS ENet 1.3 + UDP-релей
 
@@ -989,8 +1002,8 @@ t.setKeys([]);
     `ENet-Pascal/enet.pp` нужны отказ от `WinSock2`/`BaseUnix` и тела всех
     `enet_*` (теперь трамплины в JS, не заглушки). Иначе «Can't find unit
     BaseUnix» или undefined reference. Браузерный UDP = HTTP/WS-посредник
-    [tools/udp-relay.mjs](tools/udp-relay.mjs); без него `host_create` откроет
-    сессию и сразу получит ошибку релей.
+    [tools/udp-relay.mjs](tools/udp-relay.mjs); без него коннект (`send`)
+    откроет сессию и сразу получит ошибку релей.
 16. **Не путать с doom2d-rembo.** Другой код, другие WAD.
 17. **AudioContext только в клике Play.** Создать/resume до `D2DF_Start`, иначе
     autoplay policy глушит и музыку, и SFX. `decodeAudioData` без running
@@ -1022,6 +1035,10 @@ t.setKeys([]);
     **Нельзя** ставить `sys_Delay` на каждый `ProcessLoading`: загрузка MAP01
     зовёт его сотни раз и Play зависает. Delay только если `NetHost <> nil`.
     В игровом цикле (`timeout=0`) только очередь WebSocket, без sync XHR.
+    **`host_create` не должен звать `/net/open`.** `g_Net_Slist_Pulse` при
+    пустом `mlist` создавал и убивал host каждый кадр — десятки sync POST
+    `/net/open`+`/net/close`. Локально они дешёвые (~7 мс), через превью-прокси
+    Play замирает. Open только из `send` / `recv(wait>0)`.
 24. **Vercel ≠ UDP.** Релей — долгий Node-процесс. В Grok-превью он на
     том же `:8080`. На опубликованной ссылке задайте `VITE_UDP_RELAY`.
 

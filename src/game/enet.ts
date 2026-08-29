@@ -727,8 +727,10 @@ export class ENetBridge {
         _inBw: number,
         _outBw: number,
       ): number => {
+        // Do not sock.open() here. Pulse creates/destroys a host every tick
+        // in single player; opening a relay session is a sync POST that
+        // freezes Play through the preview proxy. send()/recv(wait>0) open.
         const sock = new RelayDatagramSocket();
-        if (!sock.open()) return 0;
         const n = Math.max(1, peerCount | 0);
         const peers: Peer[] = [];
         for (let i = 0; i < n; i++) peers.push(makePeer(i));
@@ -1010,7 +1012,6 @@ export class ENetBridge {
 
       socket_create: (): number => {
         const sock = new RelayDatagramSocket();
-        if (!sock.open()) return -1;
         const id = this.nextSock++;
         this.sockets.set(id, sock);
         return id;
