@@ -117,8 +117,8 @@ export function GameView() {
                 </h1>
                 <p className="text-sm leading-normal text-pretty text-fg-muted">
                   The original FreePascal engine in the browser. Campaign MAP01
-                  loads after Play. Esc opens the menu — Network talks to native
-                  Doom2D Forever servers through a UDP relay.
+                  loads after Play. Esc → menu → Network joins native Doom2D
+                  Forever servers (maps download automatically).
                 </p>
               </header>
 

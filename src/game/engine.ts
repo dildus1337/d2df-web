@@ -134,7 +134,7 @@ export class Doom2DFEngine {
   async load(onProgress: (p: LoadProgress) => void): Promise<void> {
     onProgress({ loaded: 0, total: 1, label: "Reading pack list" });
     const man = (await (await fetch("/game/manifest.json")).json()) as Manifest;
-    const wasmUrl = "/game/Doom2DF.wasm";
+    const wasmUrl = "/game/Doom2DF.wasm?v=join3";
     const wasmSize = 8_600_000;
     const fileTotal = man.files.reduce((s, f) => s + Math.max(f.size, 1), 0);
     const total = fileTotal + wasmSize;

@@ -900,6 +900,9 @@ export class ENetBridge {
       ): number => {
         const h = this.getHost(hostPtr);
         if (!h) return 0;
+        // timeout=0 is the rAF game loop — WS send is safe.
+        // timeout>0 is a blocking Pascal poll — HTTP only (WS won't flush).
+        h.sock.allowWsSend = (timeout >>> 0) === 0;
         const ev = this.serviceOnce(h, timeout >>> 0);
         if (!ev) {
           this.writeI32(kindOut, EV_NONE);

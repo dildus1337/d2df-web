@@ -1069,11 +1069,12 @@ t.setKeys([]);
     **WS upgrade не должен звать `createSession()`.** Иначе CONNECT и GET
     списка серверов уходят с разных UDP-портов, мастер не отвечает,
     «Could not connect to masterserver.» Цеплять WS к HTTP-сессии (`?id=`).
-    **После join send — по WebSocket.** Каждый тик уходит позиция игрока;
-    sync `POST /net/send` через превью-прокси замораживает уже загруженную
-    карту (кадр есть, персонаж висит). HTTP send только пока WS не OPEN
-    (первый CONNECT). Recv в rAF — очередь WS; в блокирующих циклах —
-    HTTP long-poll. LAN-scan на WEB выключен.
+    **После join send в rAF — по WebSocket.** Каждый тик уходит позиция;
+    sync `POST /net/send` через превью-прокси замораживает карту.
+    **Но `WS.send` не флашится, пока sync XHR держит поток** (connect /
+    Wait_MapInfo). Поэтому WS только при `host_service(0)`; блокирующие
+    циклы всегда HTTP POST+GET. Recv wait≥200 мс через прокси — минимум
+    1.5 с. LAN-scan на WEB выключен.
 25. **Join ≠ hash error.** `I_NET_ERR_HASH` («Your WAD is different from
     server's!») часто **не** про несовпадение файла. После `NET_MSG_INFO`
     движок зовёт `g_Res_DownloadMapWAD`, который **раньше** сразу слал

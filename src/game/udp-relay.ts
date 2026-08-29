@@ -124,6 +124,7 @@ export class RelayDatagramSocket {
   private ws: WebSocket | null = null;
   private incoming: Datagram[] = [];
   private origin: string;
+  allowWsSend = false;
   stats = {
     sent: 0,
     recv: 0,
@@ -224,9 +225,11 @@ export class RelayDatagramSocket {
     if (!this.id && !this.open()) return -1;
     const frame = encodeSend(host >>> 0, port & 0xffff, payload);
     const ws = this.ws;
-    // Same UDP session as HTTP (`?id=`). In-game ticks send pos every frame;
-    // sync XHR through the preview proxy freezes the joined map.
-    if (this.stats.ws && ws && ws.readyState === WebSocket.OPEN) {
+    // WS.send is not flushed while sync XHR holds the JS thread (connect /
+    // Wait_MapInfo / map download). Only the rAF game loop may use WS
+    // (allowWsSend, set from host_service(0)). Blocking paths stay HTTP so
+    // POST completes before the matching GET.
+    if (this.allowWsSend && this.stats.ws && ws && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(frame);
         this.stats.sent++;
@@ -255,7 +258,12 @@ export class RelayDatagramSocket {
     }
     if (waitMs <= 0) return null;
     if (!this.id && !this.open()) return null;
-    const wait = Math.max(1, Math.min(1000, waitMs | 0));
+    // Preview proxy RTT is often >300ms; a short wait returns empty before
+    // the UDP reply is forwarded and Wait_MapInfo thinks the wad is missing.
+    const wait =
+      waitMs >= 200
+        ? Math.max(1500, Math.min(2500, waitMs | 0))
+        : Math.max(1, Math.min(1000, waitMs | 0));
     try {
       this.stats.poll++;
       const raw = syncXHR("GET", `${this.origin}/net/recv/${this.id}?wait=${wait}`, null, wait);
