@@ -23,7 +23,7 @@ Doom2D Forever — модульный движок. Уже есть сменны
 | Рендер | `USE_OPENGL`, `USE_GLES1`, `USE_GLSTUB` | `USE_GLWEB` → [src/nogl/noGLWEB.inc](vendor/Doom2D-Forever/src/nogl/noGLWEB.inc) |
 | Ввод | SDL2 scancodes / stub IK_* | stub IK_* (`e_input_stub.inc`) |
 | Звук | FMOD / OpenAL / SDL_mixer | `DISABLE_SOUND` |
-| Сеть | ENet (нативный `.so`/`.dll`) | заглушка `cdecl` без `external` |
+| Сеть | ENet (нативный `.so`/`.dll`) | макрос без `external` + Pascal-заглушки всех `enet_*` |
 
 Игра рисует immediate-mode OpenGL (`glBegin(GL_QUADS)` / `glVertex2f` / `glEnd`).
 WebGL этого не умеет. Паскалевский слой `noGLWEB` собирает квады в vertex arrays
@@ -344,7 +344,13 @@ JS дальше сам дергает `ProcessMessage` через `D2DF_Tick`.
 
 `setenv` из libc на WASI нет. Заглушка `Result := 0`.
 
-#### `src/lib/enet/enet.pp`
+#### `src/lib/enet/enet.pp` и `src/lib/enet/ENet-Pascal/enet.pp`
+
+Два слоя. Без обоих линкер либо требует `libenet`, либо падает на `WinSock2`/`BaseUnix`.
+
+**Обёртка** `src/lib/enet/enet.pp` — макрос конвенции вызова. На десктопе это
+`cdecl; external` (линковка с нативной библиотекой). На WEB — только `cdecl`,
+тела берутся из юнита ниже:
 
 ```pascal
 {$IFDEF USE_WEB}
@@ -352,9 +358,30 @@ JS дальше сам дергает `ProcessMessage` через `D2DF_Tick`.
 {$ENDIF}
 ```
 
-Сеть не работает. Вызовы ENet остаются в коде, но это пустые cdecl-заглушки
-(точнее: макрос `libraryENet` больше не тянет нативный `.so`). Игра в
-одиночном режиме ENet почти не трогает.
+**Сам биндинг** `src/lib/enet/ENet-Pascal/enet.pp` (сабмодуль, +293 строки) —
+платформенные куски, которых на wasm32 нет:
+
+1. `uses` без `WinSock2` / `BaseUnix, Sockets`.
+2. `ENetSocketSet = cint` вместо `TFDSet` (структура fd_set с libc).
+3. Байт-своп через `NtoBE` / `BEtoN` вместо `htons` / `ntohl`.
+4. `ENET_SOCKETSET_*` — no-op (`EMPTY` обнуляет, `CHECK` всегда `False`).
+5. Полные Pascal-тела всех `enet_*` под `{$IFDEF USE_WEB}` (`{$CALLING cdecl}`):
+
+| Группа | Поведение заглушки |
+|--------|-------------------|
+| `enet_initialize` / `deinitialize` / `linked_version` | успех, версия из констант |
+| `enet_socket_create` / `accept` | `ENET_SOCKET_NULL` |
+| `enet_socket_bind` / `listen` / `connect` / `send` / `receive` | `-1` |
+| `enet_host_create` / `enet_host_connect` / `enet_packet_create` | `nil` |
+| `enet_host_service` / `enet_host_check_events` | `0` (нет событий) |
+| `enet_peer_*` / `enet_address_*` | no-op / `-1` / `nil` |
+
+Одиночная кампания ENet почти не трогает: `initialize` возвращает 0, хост
+не создаётся. UDP из браузера всё равно нет — сеть сознательно не портирована.
+
+Повторить порт без этих тел нельзя: после снятия `external` компилятор требует
+implementation каждого `enet_*`. Не забудьте патч **сабмодуля**
+`ENet-Pascal`, не только обёртки.
 
 #### `src/lib/vampimg/ImagingUtility.pas`
 
@@ -617,7 +644,8 @@ git clone https://github.com/Doom2D/Doom2D-Forever.git vendor/Doom2D-Forever
 - [ ] нет `e_InitWritelnDriver` на WEB
 - [ ] `PerformExecution` делает `StartSingle` и `Exit`
 - [ ] `WebKey` зовёт `g_Console_ProcessBind`
-- [ ] `formatstrf` заглушен, `USE_ASM` только x86, ENet без `external`
+- [ ] `formatstrf` заглушен, `USE_ASM` только x86
+- [ ] ENet: `libraryENet := cdecl` **и** заглушки в `ENet-Pascal/enet.pp`
 - [ ] файлы сохранены в CP1251/latin-1
 
 ### Шаг 4. Собрать WASM
@@ -641,7 +669,9 @@ ls -lh public/game/Doom2DF.wasm    # ~8 МБ
 | `Illegal assembler` в Imaging | `USE_ASM` на wasm |
 | ICE `2021091801` в `utils.pas` | нужен WEB-stub `formatstrf` |
 | ICE `200306067` в `g_gfx.pas` | полная очистка objdir |
-| `external 'enet'` / linker wants libenet | макрос `libraryENet := cdecl` |
+| `external 'enet'` / linker wants libenet | макрос `libraryENet := cdecl` в обёртке |
+| `Can't find unit WinSock2` / `BaseUnix` в ENet | не патчили `ENet-Pascal/enet.pp` (`IFNDEF USE_WEB` вокруг сокетов) |
+| `enet_host_create` not found / undefined | нет Pascal-тел `enet_*` в `ENet-Pascal` |
 | `APPTYPE is not supported` | предупреждение, можно игнорировать |
 
 ### Шаг 5. Упаковать WAD
@@ -754,7 +784,10 @@ t.setKeys([]);
 13. **Автостарт языка.** `gAskLanguage := False`, иначе меню блокирует MAP01.
 14. **`--no-fbo --like-win --rw-dir /`.** Другой набор аргументов ищет файлы
     не там и включает FBO, которого нет.
-15. **Не путать с doom2d-rembo.** Другой код, другие WAD.
+15. **ENet — два файла.** Снять `external` недостаточно: в сабмодуле
+    `ENet-Pascal/enet.pp` нужны отказ от `WinSock2`/`BaseUnix` и тела всех
+    `enet_*`. Иначе «Can't find unit BaseUnix» или undefined reference.
+16. **Не путать с doom2d-rembo.** Другой код, другие WAD.
 
 ---
 
@@ -763,7 +796,7 @@ t.setKeys([]);
 | Подсистема | Статус | Почему |
 |------------|--------|--------|
 | Звук (FMOD / OpenAL / SDL_mixer) | выключен `DISABLE_SOUND` | нативные `.so`, декодирование; можно позже через WebAudio |
-| Сеть ENet | заглушка | нет UDP из браузера без прокси; одиночная кампания работает |
+| Сеть ENet | заглушки всех `enet_*` (макрос + тела в сабмодуле) | нет UDP из браузера без прокси; одиночная кампания работает |
 | Holmes (in-game editor UI) | выключен | тянет SDL + FlexUI |
 | miniupnpc | выключен | нативный код |
 | FBO / bloom | `--no-fbo` | достаточно отрисовки в backbuffer канваса |
