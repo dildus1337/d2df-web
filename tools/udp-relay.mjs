@@ -35,7 +35,7 @@ export const OP_RECV = 0x03;
 
 const MAX_SESSIONS = 64;
 const MAX_QUEUE = 256;
-const MAX_PAYLOAD = 4096;
+const MAX_PAYLOAD = 65535;
 const DEFAULT_PORT = Number(process.env.UDP_RELAY_PORT || 8088);
 
 /**

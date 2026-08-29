@@ -141,7 +141,9 @@ export class Doom2DFEngine {
     this.wasi.ensureDir("/data/lang");
     this.wasi.ensureDir("/maps");
     this.wasi.ensureDir("/maps/megawads");
+    this.wasi.ensureDir("/maps/downloads");
     this.wasi.ensureDir("/wads");
+    this.wasi.ensureDir("/wads/downloads");
     this.wasi.ensureDir("/logs");
     this.wasi.ensureDir("/screenshots");
     this.wasi.ensureDir("/stats");

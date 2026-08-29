@@ -441,6 +441,11 @@ Dev: Vite-плагин [scripts/udp-relay-plugin.mjs](scripts/udp-relay-plugin.m
 В игре: Esc → меню → Network. Список серверов идёт на `dfms.doom2d.org:25665`
 тем же ENet. Хостинг из браузера и LAN-broadcast не делались.
 
+Join: после `NET_MSG_INFO` (WadName, Map, MD5) клиент ищет тот же файл
+в `/maps` по MD5 **до** скачивания. Smolensk DM = `CTF2_NFK.dfz`
+(`be4b1435a99614a7a91edf75db9b40de`) уже в комплекте. Канал 11
+(`NET_CHAN_DOWNLOAD`) нужен только если локального WAD нет.
+
 Повторить порт без тел `enet_*` нельзя: после снятия `external` компилятор
 требует implementation каждого `enet_*`. Не забудьте патч **сабмодуля**
 `ENet-Pascal`, не только обёртки.
@@ -1055,6 +1060,18 @@ t.setKeys([]);
     списка серверов уходят с разных UDP-портов, мастер не отвечает,
     «Could not connect to masterserver.» Цеплять WS к HTTP-сессии (`?id=`).
     `send()` — только HTTP. LAN-scan на WEB выключен.
+25. **Join ≠ hash error.** `I_NET_ERR_HASH` («Your WAD is different from
+    server's!») часто **не** про несовпадение файла. После `NET_MSG_INFO`
+    движок зовёт `g_Res_DownloadMapWAD`, который **раньше** сразу слал
+    `NTF_CLIENT_MAP_REQUEST` в канал 11 и при любом сбое этого канала
+    возвращал `''` — даже если нужный WAD уже лежит в `/maps`
+    (Smolensk DM = `CTF2_NFK.dfz`, MD5 `be4b1435…` совпадает с комплектом).
+    Сначала матч по имени+MD5, `Wait_MapInfo` — потом; если info не пришёл,
+    локальный файл всё равно берётся. JS ENet: не сжимать `channelCount`
+    ниже 12, `peer_send(11)` доращивает канал, фрагменты двигают
+    `inReliable` (иначе `DONE` после 8 КБ-чанков не доходит).
+    `ensureDir(/maps/downloads)` + `/wads/downloads`. Релей
+    `MAX_PAYLOAD` = 65535, не 4096.
 24. **Vercel ≠ UDP.** Релей — долгий Node-процесс. В Grok-превью он на
     том же `:8080`. На опубликованной ссылке задайте `VITE_UDP_RELAY`.
 
@@ -1115,5 +1132,8 @@ AGENTS.project.md          правило: держать оба md в синх�
 - [ ] после Play: `__d2df.audio().loads > 0`, в логе `[snd] xm play "..."` (MAP01)
 - [ ] H (огонь) увеличивает `audio().plays`
 - [ ] стены/пол тайлятся, спрайты и HUD без magenta; `__d2df.tex().errors === 0`
+- [ ] join нативного сервера с WAD из комплекта (Smolensk DM / `CTF2_NFK.dfz`)
+      не даёт `Your WAD is different from server's!`; в логе
+      `local map wad [...] matches server hash`
 
 Если все пункты зелёные — в браузере крутится настоящий Doom2D Forever.

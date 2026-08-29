@@ -55,6 +55,8 @@ const TIMEOUT_MIN = 5000;
 const TIMEOUT_MAX = 30000;
 const PACKET_RELIABLE = 1;
 const PACKET_UNSEQUENCED = 2;
+/** D2DF NET_CHANNELS = 12; channel 11 is map download. Never shrink below this. */
+const MIN_GAME_CHANNELS = 12;
 
 type OutCmd = {
   command: number;
@@ -143,6 +145,27 @@ function makeChannels(n: number): Channel[] {
   return out;
 }
 
+function ensureChannel(peer: Peer, chId: number): Channel | null {
+  if (chId < 0 || chId > 255 || chId === 0xff) return null;
+  while (peer.channels.length <= chId) {
+    peer.channels.push({ outReliable: 0, outUnreliable: 0, inReliable: 0, incoming: new Map() });
+  }
+  if (peer.channelCount <= chId) peer.channelCount = chId + 1;
+  return peer.channels[chId]!;
+}
+
+function advanceReliable(peer: Peer, chId: number, relSeq: number) {
+  const ch = ensureChannel(peer, chId);
+  if (!ch) return;
+  const expected = (ch.inReliable + 1) & 0xffff;
+  if (relSeq === expected) {
+    ch.inReliable = relSeq;
+  } else {
+    const ahead = (relSeq - ch.inReliable) & 0xffff;
+    if (ahead > 0 && ahead < 4096) ch.inReliable = relSeq;
+  }
+}
+
 function makePeer(index: number): Peer {
   return {
     index,
@@ -194,17 +217,26 @@ export class ENetBridge {
   private sockets = new Map<number, RelayDatagramSocket>();
   private nextSock = 1;
   private lastPacket: Uint8Array | null = null;
-  stats = { hosts: 0, events: 0, datagrams: 0 };
+  stats = { hosts: 0, events: 0, datagrams: 0, lastSendCh: -1, lastSendOk: 1, channelCount: 0 };
 
   snapshot() {
     const socks: { sent: number; recv: number; poll: number; ws: boolean; open: boolean; lastError: string }[] = [];
     for (const h of this.hosts.values()) socks.push({ ...h.sock.stats });
     for (const s of this.sockets.values()) socks.push({ ...s.stats });
+    let channelCount = 0;
+    for (const h of this.hosts.values()) {
+      for (const p of h.peers) {
+        if (p.state === STATE.CONNECTED) channelCount = Math.max(channelCount, p.channelCount);
+      }
+    }
     return {
       hosts: this.hosts.size,
       events: this.stats.events,
       datagrams: this.stats.datagrams,
       socks,
+      channelCount,
+      lastSendCh: this.stats.lastSendCh,
+      lastSendOk: this.stats.lastSendOk,
     };
   }
 
@@ -474,6 +506,17 @@ export class ENetBridge {
     host.events.push({ kind: EV_RECEIVE, peer: peer.index, channel, data: payload });
   }
 
+  private drainIncoming(host: Host, peer: Peer, chId: number) {
+    const ch = ensureChannel(peer, chId);
+    if (!ch) return;
+    while (ch.incoming.has((ch.inReliable + 1) & 0xffff)) {
+      ch.inReliable = (ch.inReliable + 1) & 0xffff;
+      const held = ch.incoming.get(ch.inReliable)!;
+      ch.incoming.delete(ch.inReliable);
+      this.deliver(host, peer, held.channel, held.payload);
+    }
+  }
+
   private handleFragment(
     host: Host,
     peer: Peer,
@@ -547,8 +590,14 @@ export class ENetBridge {
       if (mtu >= 576 && mtu <= 4096) peer.mtu = mtu;
       if (windowSize) peer.windowSize = windowSize;
       if (channelCount >= 1 && channelCount <= 255) {
-        peer.channelCount = channelCount;
-        if (peer.channels.length !== channelCount) peer.channels = makeChannels(channelCount);
+        // Never shrink: D2DF needs 12 channels (download = 11). A parse
+        // glitch or a smaller VERIFY would make peer_send(ch 11) return -1
+        // and join dies with "Your WAD is different from server's!".
+        const ch = Math.max(channelCount, peer.channelCount, MIN_GAME_CHANNELS);
+        peer.channelCount = ch;
+        if (peer.channels.length < ch) {
+          peer.channels = peer.channels.concat(makeChannels(ch - peer.channels.length));
+        }
       }
       peer.state = STATE.CONNECTED;
       peer.lastRecv = host.time;
@@ -582,18 +631,13 @@ export class ENetBridge {
       const dataLen = body.getUint16(bodyOff + 4);
       const payload = new Uint8Array(body.buffer, body.byteOffset + bodyOff + 6, dataLen);
       if (needsAck) this.queueAck(peer, hdr.channel, hdr.relSeq, sentTime);
-      const ch = peer.channels[hdr.channel];
+      const ch = ensureChannel(peer, hdr.channel);
       if (!ch) return size + dataLen;
       const expected = (ch.inReliable + 1) & 0xffff;
       if (hdr.relSeq === expected) {
         ch.inReliable = hdr.relSeq;
         this.deliver(host, peer, hdr.channel, payload.slice());
-        while (ch.incoming.has((ch.inReliable + 1) & 0xffff)) {
-          ch.inReliable = (ch.inReliable + 1) & 0xffff;
-          const held = ch.incoming.get(ch.inReliable)!;
-          ch.incoming.delete(ch.inReliable);
-          this.deliver(host, peer, held.channel, held.payload);
-        }
+        this.drainIncoming(host, peer, hdr.channel);
       } else {
         const ahead = (hdr.relSeq - expected) & 0xffff;
         if (ahead > 0 && ahead < 1024) {
@@ -626,7 +670,9 @@ export class ENetBridge {
       const offset = body.getUint32(bodyOff + 20);
       const slice = new Uint8Array(body.buffer, body.byteOffset + bodyOff + 24, dataLen).slice();
       if (needsAck) this.queueAck(peer, hdr.channel, hdr.relSeq, sentTime);
+      advanceReliable(peer, hdr.channel, hdr.relSeq);
       this.handleFragment(host, peer, hdr.channel, startSeq, fragNum, fragCount, total, offset, slice);
+      this.drainIncoming(host, peer, hdr.channel);
       return size + dataLen;
     }
 
@@ -863,8 +909,14 @@ export class ENetBridge {
         const peer = h.peers[peerIdx | 0];
         if (!peer || peer.state !== STATE.CONNECTED) return -1;
         const chId = channel & 0xff;
-        const ch = peer.channels[chId];
-        if (!ch) return -1;
+        const ch = ensureChannel(peer, chId);
+        this.stats.lastSendCh = chId;
+        if (!ch) {
+          this.stats.lastSendOk = 0;
+          console.warn("[enet] peer_send missing channel", chId, "count", peer.channelCount);
+          return -1;
+        }
+        this.stats.lastSendOk = 1;
         const payload = this.heap().slice(dataPtr >>> 0, (dataPtr >>> 0) + (dataLen >>> 0));
         const reliable = (flags & PACKET_RELIABLE) !== 0;
         const mtuPayload = Math.max(64, peer.mtu - 32);

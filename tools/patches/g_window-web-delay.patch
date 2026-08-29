@@ -50,3 +50,14 @@
 #
 # JS: WS must attach to the HTTP session (?id=). Never create a second UDP
 # socket on upgrade. send() always HTTP. WELL_KNOWN IPs for dfms/dfms2.
+#
+# ------------------------------------------------------------------
+# 5) g_res_downloader.pas / g_net.pas — WAD hash join
+# I_NET_ERR_HASH on Smolensk DM (CTF2_NFK.dfz, MD5 matches the shipped
+# file) because DownloadMapWAD required Wait_MapInfo (channel 11) BEFORE
+# looking at the local wad. Now: hash-match first; if Wait_MapInfo fails
+# and a local file matches, still join. Unknown ENet events on USE_WEB
+# do not abort the download loop. JS: never shrink channels below 12;
+# peer_send grows channel 11; fragments advance inReliable.
+# engine.ts ensureDir /maps/downloads /wads/downloads.
+# relay MAX_PAYLOAD 65535.
