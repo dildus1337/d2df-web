@@ -1,0 +1,810 @@
+# Порт Doom2D Forever в браузер (WebAssembly)
+
+Это не клон и не «Rembo». В браузере крутится **оригинальный движок Doom2D Forever**
+(FreePascal / SDL2 / OpenGL), скомпилированный в `wasm32-wasip1`. JavaScript только
+хостит WASM: файловая система, GLES1 поверх WebGL и игровой цикл.
+
+Документ фиксирует **что было сделано, зачем, какими инструментами**, и даёт
+**пошаговое руководство**, по которому человек может повторить порт самостоятельно.
+
+Исходники движка: [vendor/Doom2D-Forever](vendor/Doom2D-Forever) (GPL-3).
+Готовый модуль: [public/game/Doom2DF.wasm](public/game/Doom2DF.wasm) (~8.2 МБ).
+Официальные WAD: [public/game/](public/game/) (~26 МБ данных).
+
+---
+
+## 1. Зачем именно так
+
+Doom2D Forever — модульный движок. Уже есть сменные драйверы:
+
+| Слой | Существующие варианты | Что добавлено для веба |
+|------|------------------------|-------------------------|
+| Система (окно, время, ввод) | `USE_SDL`, `USE_SDL2`, `USE_SYSSTUB` | `USE_WEB` → [src/game/web/system.inc](vendor/Doom2D-Forever/src/game/web/system.inc) |
+| Рендер | `USE_OPENGL`, `USE_GLES1`, `USE_GLSTUB` | `USE_GLWEB` → [src/nogl/noGLWEB.inc](vendor/Doom2D-Forever/src/nogl/noGLWEB.inc) |
+| Ввод | SDL2 scancodes / stub IK_* | stub IK_* (`e_input_stub.inc`) |
+| Звук | FMOD / OpenAL / SDL_mixer | `DISABLE_SOUND` |
+| Сеть | ENet (нативный `.so`/`.dll`) | заглушка `cdecl` без `external` |
+
+Игра рисует immediate-mode OpenGL (`glBegin(GL_QUADS)` / `glVertex2f` / `glEnd`).
+WebGL этого не умеет. Паскалевский слой `noGLWEB` собирает квады в vertex arrays
+и вызывает GLES1-подобные импорты (`glDrawArrays`). JS-слой [src/game/gles1.ts](src/game/gles1.ts)
+переводит их в WebGL 1/2 шейдер.
+
+Писать игру заново незачем: вся физика, карты, монстры, HUD, консоль — уже в Pascal.
+
+---
+
+## 2. Архитектура
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  Браузер (React + <canvas>)                                     │
+│  src/game/game-view.tsx  — оверлей Play, масштабирование        │
+│  src/game/touch-pad.tsx  — сенсорные кнопки (мобильный)         │
+└──────────────┬──────────────────────────────────────────────────┘
+               │
+               ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  JS-хост  src/game/engine.ts                                    │
+│                                                                 │
+│  1. fetch /game/manifest.json + WAD + Doom2DF.wasm              │
+│  2. WasiFs.putFile(...)  — in-memory VFS                        │
+│  3. WebAssembly.instantiate(imports: wasi + gl + web)           │
+│  4. exports._initialize()     ← reactor, не _start              │
+│  5. exports.D2DF_Start()      ← Main + StartSingle(MAP01)       │
+│  6. requestAnimationFrame → D2DF_Tick()                         │
+│  7. keydown → D2DF_Key(IK_*, down)                              │
+└──────────────┬──────────────────────────────────────────────────┘
+               │ imports                          ▲ exports
+               ▼                                  │
+┌──────────────────────────┐    ┌─────────────────────────────────┐
+│ wasi_snapshot_preview1   │    │ memory, _initialize             │
+│  (28 функций, свой FS)   │    │ D2DF_Start / Tick / Key / Char  │
+│ gl  (55 GLES1-подобных)  │    │ D2DF_Resize / PlayerX / VelX    │
+│ web.now_ms : i64         │    │ wasiAlloc / wasiFree            │
+│ web.set_size(w,h)        │    └─────────────────────────────────┘
+└──────────────────────────┘
+               │
+               ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  FreePascal  wasm32-wasip1  library Doom2DF                     │
+│  -dUSE_WEB -dDISABLE_SOUND                                      │
+│  Main → PerformExecution → g_Game_StartSingle(DOOM2D.WAD:\MAP01)│
+│  каждый кадр: ProcessMessage() = Update + Draw                  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+Цепочка ввода (без неё A/D не двигают игрока):
+
+```
+keydown KeyA
+  → engine.ts D2DF_Key(IK_A=82, 1)
+    → WebKey → e_KeyUpDown + g_Console_ProcessBind
+      → консольная команда +p1_moveleft
+        → gPlayerAction[0, ACTION_MOVELEFT]
+          → TPlayer.Run(D_LEFT)
+```
+
+Бинды по умолчанию (`g_Console_ResetBinds`): A/D ходьба, W/S взгляд, Space прыжок,
+H огонь, J использовать, Esc меню.
+
+---
+
+## 3. Инструменты
+
+| Инструмент | Зачем |
+|------------|--------|
+| **FPC 3.3.1 trunk** (`ppcrosswasm32`) | Кросс-компилятор `wasm32-wasip1`. В 3.2.2 цели WASM нет. |
+| **FPC 3.2.2 native** (`ppcx64`) | Бутстрап, чтобы собрать trunk. |
+| **LLVM `wasm-ld` / lld** (опционально) | Внешний линкер. Сборка игры идёт **внутренним** линкером FPC (`-XX- -Xs-`). |
+| **Python 3** | Патчи Pascal **только** в `latin-1`/`cp1251`. UTF-8 `search_replace` портит кириллические комментарии. |
+| **Git** | Клонировать D2DF и FPC. Смотреть дифф патчей. |
+| **Официальный Windows-билд D2DF** | `data/`, `maps/`, `wads/` — без них движок стартует, но «Model Doomer not found». |
+| **Браузер с WebGL2** | VAO обязателен: WebGL2 без `createVertexArray` + `bindVertexArray` рисует чёрный кадр. |
+| **`wasm-objdump` / парсер секций** | Проверить импорты/экспорты после линковки. |
+
+Целевой триплет:
+
+```
+CPU = wasm32
+OS  = wasip1          # WASI preview1, не emscripten, не wasi-threads
+тип = library         # reactor: точка входа _initialize, не _start
+```
+
+Почему `library`, а не `program`: `program` линкуется как WASI command (`_start`
+один раз и выходит). Браузеру нужен **reactor**: инициализация юнитов, затем
+повторные вызовы `D2DF_Tick` из `requestAnimationFrame`.
+
+---
+
+## 4. Все изменения в движке
+
+Источники в CP1251 (ANSI 1251). Патчить так:
+
+```python
+from pathlib import Path
+p = Path("src/game/g_main.pas")
+t = p.read_text(encoding="latin-1")
+t = t.replace(old, new)          # old/new — чистый ASCII
+p.write_text(t, encoding="latin-1")
+```
+
+Никогда не открывать эти файлы как UTF-8 и не сохранять обратно.
+
+Ниже — **каждый** затронутый файл и причина.
+
+### 4.1 Новые файлы
+
+#### `src/shared/a_modes.inc` — дефайны `USE_WEB` / `USE_GLWEB`
+
+```pascal
+{$IFDEF USE_WEB}
+  {$DEFINE USE_GLWEB}
+  {$DEFINE DISABLE_SOUND}
+  {$UNDEF USE_SDL}
+  {$UNDEF USE_SDL2}
+  {$UNDEF USE_SYSSTUB}
+  {$UNDEF USE_OPENGL}
+  {$UNDEF USE_GLES1}
+  {$UNDEF USE_GLSTUB}
+  {$UNDEF ENABLE_HOLMES}
+  {$UNDEF USE_MINIUPNPC}
+{$ENDIF}
+```
+
+Плюс проверки «ровно один системный драйвер» и «ровно один рендер-драйвер»,
+чтобы `USE_GLWEB` не конфликтовал с GLES1/GL/STUB.
+
+Зачем: один флаг `-dUSE_WEB` выключает SDL, OpenGL desktop, Holmes, miniupnpc, звук.
+
+#### `src/nogl/noGLWEB.inc` — GLES1-импорты + эмуляция `glBegin`
+
+По образцу существующего `noGLES1.inc` (Android), но без SDL_GL_GetProcAddress.
+
+- Все `es_gl*` объявлены как `cdecl; external 'gl' name 'gl…'`.
+  Модуль импорта WASM — строка `'gl'`. JS обязан предоставить ровно эти имена.
+- `glBegin` / `glVertex2f` / `glColor4ub` / `glTexCoord2f` / `glEnd` копят массивы.
+- Квады на лету режутся в треугольники (повтор вершин 0 и 2 при 4-й вершине):
+
+```pascal
+if (cmds.mode = GL_QUADS) and (i div vpx mod 4 = 3) then
+begin
+  { скопировать v0 и v2, затем добавить v3 → два треугольника }
+end;
+```
+
+- `glEnd` вызывает `glVertexPointer` + `glDrawArrays(GL_TRIANGLES, …)`.
+- `nogl_Init` / `nogl_Quit` — обычные процедуры, **не** `procedure variable`.
+  В `noGLES1` там указатели на функции SDL; для веба это не компилируется
+  (`var procedure` / «can't take address of nogl_Quit»).
+- `glGetString` возвращает фейковые `GL_OES_framebuffer_object` и `GL_OES_texture_npot`,
+  чтобы движок не включал эмуляцию NPOT и FBO.
+
+#### `src/game/web/system.inc` — системный драйвер
+
+Аналог `sdl2/system.inc`, но без SDL.
+
+| Функция | Поведение |
+|---------|-----------|
+| `sys_GetTicks` | `web.now_ms()` — **Int64**, JS обязан вернуть `bigint` |
+| `sys_SetDisplayMode` | пишет `gScreenWidth/Height`, зовёт `web.set_size`, `nogl_Init` |
+| `sys_Delay` / `Yield` | пустые: спить в WASM нельзя, кадр крутит JS |
+| `sys_HandleEvents` | только очередь символов для консоли/чата |
+| `WebTick` | `ProcessMessage()` — один кадр Update+Draw |
+| `WebKey` | `e_KeyUpDown` + **`g_Console_ProcessBind`** |
+| `WebPlayerX/VelX` | `gPlayer1.GameX` / `GameVelX` для QA-пробы управления |
+
+Без `g_Console_ProcessBind` клавиши попадают в `InputBuffer`, но консольные
+бинды `+p1_moveleft` не срабатывают. Игрок стоит на месте. SDL так и делает
+(`HandleKeyboard` → `g_Console_ProcessBind`). Сначала `WebKey` звал только
+`KeyPress` (GUI) — это была ошибка.
+
+Внешние импорты модуля `'web'`:
+
+```pascal
+function web_now_ms: Int64; cdecl; external 'web' name 'now_ms';
+procedure web_set_size(w, h: Integer); cdecl; external 'web' name 'set_size';
+```
+
+`web_log` объявлен, но не используется — линкер его не импортирует. Не добавляйте
+мёртвые `external`, если не готовы реализовать их в JS: недостающий импорт =
+`LinkError` при `instantiate`.
+
+#### `src/game/web/touch.inc`
+
+Заглушка: `g_touch_enabled := False`. Экранные кнопки живут в DOM, не в GL HUD.
+
+### 4.2 Патчи существующих файлов
+
+#### `src/game/Doom2DF.lpr` — `library` + экспорты
+
+```pascal
+{$IF DEFINED(ANDROID) OR DEFINED(USE_WEB)} library {$ELSE} program {$ENDIF} Doom2DF;
+```
+
+Экспорты с **публичным алиасом** (иначе FPC манглит имя и JS его не видит):
+
+```pascal
+procedure D2DF_Tick; cdecl; [public, alias: 'D2DF_Tick'];
+begin
+  WebTick();
+end;
+{ аналогично D2DF_Key, D2DF_Char, D2DF_Resize, D2DF_PlayerX, D2DF_PlayerVelX }
+
+procedure D2DF_Start; cdecl; [public, alias: 'D2DF_Start'];
+begin
+  Main();
+{$IFDEF USE_WEB}
+  Exit;          { не идти в «Shutdown with no errors» }
+{$ENDIF}
+  ...
+finally
+{$IFNDEF USE_WEB}
+  e_DeinitLog(); { на WEB финализация убивает лог и зовёт sys_Final }
+{$ENDIF}
+end;
+
+exports
+  D2DF_Start, D2DF_Tick, D2DF_Key, D2DF_Char, D2DF_Resize, D2DF_PlayerX, D2DF_PlayerVelX;
+
+begin
+  { только initialization юнитов; JS сам зовёт D2DF_Start после instantiate }
+end.
+```
+
+Почему `Exit` после `Main`: `Main` на WEB сам возвращается из `PerformExecution`
+после автостарта карты. Без `Exit` код шёл в shutdown и `e_DeinitLog`.
+
+`cthreads` на `CPUWASM32` нет — обёрнут в `UNIX AND NOT CPUWASM32`.
+
+Нельзя вкладывать `D2DF_Tick` внутрь `D2DF_Start` как nested procedure:
+вложенные процедуры не экспортируются.
+
+#### `src/game/g_main.pas`
+
+1. `GetBinaryPath` на WEB всегда `'/'`. Иначе Pascal берёт `ParamStr(0)` =
+   `Doom2DF` без каталога, и все пути (`data/`, `maps/`) ломаются.
+2. `BaseUnix` / `fpReadLink` недоступны на WASM — `LINUX AND NOT CPUWASM32`.
+3. **Не вызывать `e_InitWritelnDriver`**. Он делает `Rewrite(output)` →
+   `call_indirect` на `TextRec.OpenFunc` с несовместимой сигнатурой →
+   `RuntimeError: function signature mismatch` ещё до `D2DF_Start`.
+4. После `PerformExecution` — `Exit`, чтобы не звать `sys_Final`.
+
+#### `src/game/g_window.pas`
+
+1. `ProcessMessage` вынесен в `interface` (нужен `WebTick`).
+2. На WEB нет настоящего GL, NPOT/FBO выключены явно.
+3. Главный цикл заменён на автостарт и возврат:
+
+```pascal
+{$IFDEF USE_WEB}
+  if not gGameOn then
+    g_Game_StartSingle(gDefaultMegawadStart, False, 1);
+    { = 'megawads/DOOM2D.WAD:\MAP01' }
+  Result := 0;
+  Exit;
+{$ENDIF}
+repeat until ProcessMessage();   { обычный десктопный цикл }
+```
+
+JS дальше сам дергает `ProcessMessage` через `D2DF_Tick`.
+
+#### `src/game/g_system.pas` / `g_touch.pas`
+
+Подключение инклудов по аналогии с SDL:
+
+```pascal
+{$IFDEF USE_WEB}
+  {$INCLUDE ./web/system.inc}
+{$ENDIF}
+```
+
+#### `src/engine/e_input.pas`
+
+```pascal
+{$IF DEFINED(USE_SYSSTUB) OR DEFINED(USE_SDL) OR DEFINED(USE_WEB)}
+  {$I e_input_stub.inc}   { IK_A=82 … IK_Z=107, IK_SPACE=18, IK_ESCAPE=1 }
+```
+
+Не SDL2 scancodes. JS-таблица в [src/game/keys.ts](src/game/keys.ts) обязана
+совпадать с `e_input_stub.inc` один в один.
+
+#### `src/nogl/noGL.pas` + `noGLuses.inc`
+
+```pascal
+{$IFDEF USE_GLWEB}
+  {$I noGLWEB.inc}
+{$ENDIF}
+
+{$IF DEFINED(USE_GLES1) OR DEFINED(USE_GLSTUB) OR DEFINED(USE_GLWEB)}
+  noGL in '../nogl/noGL.pas',
+```
+
+#### `src/game/g_options.pas`
+
+```pascal
+{$IFDEF USE_WEB}
+  gAskLanguage := False;
+{$ENDIF}
+```
+
+Иначе при старте всплывает GUI выбора языка, и `StartSingle` не доходит до карты.
+
+#### `src/game/g_console.pas`
+
+Юнит `Keyboard` (raw TTY) есть только в HEADLESS-сервере. На WASM его нет
+в RTL. Обёрнут в `{$IFDEF HEADLESS}`.
+
+#### `src/shared/utils.pas` — заглушка `formatstrf`
+
+Вложенный C-printf форматтер даёт **ICE 2021091801** на wasm32. WEB-ветка —
+плоский `IntToStr`/`FloatToStr`. Логи чуть беднее, зато компилируется.
+
+#### `src/shared/envvars.pas`
+
+`setenv` из libc на WASI нет. Заглушка `Result := 0`.
+
+#### `src/lib/enet/enet.pp`
+
+```pascal
+{$IFDEF USE_WEB}
+  {$DEFINE libraryENet := cdecl}   { без `external` — не линковать libenet }
+{$ENDIF}
+```
+
+Сеть не работает. Вызовы ENet остаются в коде, но это пустые cdecl-заглушки
+(точнее: макрос `libraryENet` больше не тянет нативный `.so`). Игра в
+одиночном режиме ENet почти не трогает.
+
+#### `src/lib/vampimg/ImagingUtility.pas`
+
+`BaseUnix` / `GetTimeOfDay` нет на WASM:
+
+```pascal
+{$ELSEIF Defined(CPUWASM32) OR Defined(USE_WEB)}
+function GetTimeMicroseconds: Int64;
+begin
+  Result := Int64(GetTickCount64()) * 1000;
+end;
+```
+
+#### `src/lib/vampimg/ImagingOptions.inc`
+
+`USE_ASM` только при `CPUX86`. На wasm32 ассемблерные копипасты x86 — ошибка
+компиляции.
+
+---
+
+## 5. JS-хост (то, чего в Pascal нет)
+
+Всё лежит в [src/game/](src/game/).
+
+| Файл | Роль |
+|------|------|
+| [wasi.ts](src/game/wasi.ts) | WASI preview1 + in-memory FS |
+| [gles1.ts](src/game/gles1.ts) | GLES1 фиксированный пайплайн → WebGL |
+| [engine.ts](src/game/engine.ts) | загрузка, instantiate, rAF, ввод, проба A/D |
+| [keys.ts](src/game/keys.ts) | `event.code` → `IK_*` |
+| [game-view.tsx](src/game/game-view.tsx) | Play-оверлей, CSS-скейл канваса |
+| [touch-pad.tsx](src/game/touch-pad.tsx) | кнопки A/D/W/S/Space/H/J/Esc |
+
+### 5.1 WASI (`wasi.ts`) — критичные детали
+
+FPC RTL для wasip1 вызывает preview1, не «Node WASI». Свой слой обязателен:
+в браузере нет `WASI` из Node, и preopen должен быть `/` с файлами в памяти.
+
+- **preopen fd=3 → `/`**. FPC ищет `data/`, `maps/` от корня.
+- **пути case-insensitive** (`Map` ключ = `toLowerCase()`). Открытие
+  `doomer.wad` находит `Doomer.WAD`.
+- **`fd_readdir` отдаёт имена в lower-case.** `FindFirst('/data/models/*.wad')`
+  в SysUtils использует **регистрозависимый** `FNMatch`. Маска `*.wad`,
+  файл `Doomer.WAD` — не совпадает. После lower-case листинга имя становится
+  `doomer.wad`, маска срабатывает, `path_open` находит файл по CI-ключу.
+  Без этого: `no player models found` / `Can't create player #1`, чёрный кадр
+  при 70k draw-call'ах (рисуется пустой мир).
+- **filestat = 64 байта**, раскладка preview1:
+
+```
+dev u64 @0 | ino u64 @8 | filetype u8 @16 | nlink u64 @24 | size u64 @32
+| atim u64 @40 | mtim u64 @48 | ctim u64 @56
+```
+
+  Неправильный оффсет `size` → нулевая длина WAD → «can't parse».
+- **`fd_readdir` dirent** (FPC): `next u64`, `ino u64`, `namlen u32`,
+  `type u8`, имя сразу после 24 байт. Cookie = индекс+1.
+- i64-аргументы (`clock_time_get`, `fd_seek`) приходят как `bigint | number`.
+  Всегда через `BigInt(...)`.
+- stdout → `logs[]` + `console.info('[d2df]', line)`. Кодировка лога — latin-1.
+
+### 5.2 GLES1 (`gles1.ts`)
+
+- Один шейдер: `u_mvp * vec4(a_pos,0,1)`, цвет × текстура, alpha-test через
+  `discard` (`GL_GREATER` / `GEQUAL` / `NOTEQUAL`).
+- Стек матриц MODELVIEW/PROJECTION, `glOrthof` как в GLES1 (column-major).
+- Client arrays: читает `Float32Array` из WASM-памяти по pointer+stride.
+  Невыровненный pointer → ручной `DataView.getFloat32` (иначе RangeError).
+- **WebGL2 + VAO.** Без `createVertexArray()`/`bindVertexArray()` атрибуты
+  не привязаны к default VAO, `drawArrays` молча рисует ничего.
+- Текстуры по умолчанию `NEAREST` + `CLAMP_TO_EDGE` (NPOT + пиксель-арт).
+- FBO-импорты — заглушки, статус всегда `FRAMEBUFFER_COMPLETE`. Игра
+  стартует с `--no-fbo`.
+- `UNPACK_ALIGNMENT = 1` — спрайты не кратны 4.
+
+### 5.3 Движок (`engine.ts`)
+
+Аргументы процесса (WASI `args_get`), как у Windows-клиента:
+
+```
+Doom2DF --like-win --rw-dir / --con-stdout --no-fbo
+```
+
+`--like-win` — пути в стиле Windows-раскладки (`data/`, `maps/`, `wads/`).
+`--rw-dir /` — писать сейвы/логи в корень VFS.
+`--con-stdout` — консольные сообщения в stdout (видны в DevTools).
+`--no-fbo` — не создавать offscreen framebuffer.
+
+Порядок:
+
+1. Скачать `manifest.json`, все файлы параллельно (6 воркеров), WASM.
+2. `wasi.putFile('/'+path, bytes)`.
+3. `instantiate({ wasi_snapshot_preview1, gl, web })`.
+4. Обёртка импортов: `web.now_ms` **всегда** возвращает `bigint`
+   (`i64` ABI). Обычный `number` → trap.
+5. `_initialize()` — initialization всех Pascal-юнитов.
+6. По клику Play: `D2DF_Start()` затем rAF → `D2DF_Tick()`.
+7. `window.__controlsTest = { getYaw, getSpeed, setKeys }` —
+   проба A=влево / D=вправо. Для 2D `getYaw = -playerX`, чтобы
+   канонический тест «A увеличивает yaw» выполнялся.
+
+---
+
+## 6. Игровые данные
+
+Откуда: официальный Windows-релиз Doom2D Forever (рядом с `Doom2DF.exe`).
+В этой сборке он был распакован в `/tmp/d2df-win`. Нужны не exe/dll, а контент:
+
+```
+data/game.WAD              # основной пакет (текстуры, звуки, mapdef, ~9 МБ)
+data/models/Doomer.WAD     # и прочие модели (.wad / .dfz)
+data/lang/                 # необязательно
+maps/**                    # включая maps/megawads/Doom2D.WAD  ← кампания
+wads/standart.WAD
+wads/shrshade.WAD
+```
+
+Кладётся в `public/game/` с той же иерархией. `manifest.json`:
+
+```json
+{ "files": [ { "path": "data/game.WAD", "size": 9075781 }, ... ] }
+```
+
+Генерация манифеста:
+
+```bash
+python3 - <<'PY'
+import json, os
+root = "public/game"
+files = []
+for dirpath, _, names in os.walk(root):
+    for n in names:
+        if n in ("manifest.json", "Doom2DF.wasm"): continue
+        p = os.path.join(dirpath, n)
+        rel = os.path.relpath(p, root).replace("\\", "/")
+        files.append({"path": rel, "size": os.path.getsize(p)})
+files.sort(key=lambda x: x["path"])
+open(os.path.join(root, "manifest.json"), "w").write(json.dumps({"files": files}, indent=2))
+PY
+```
+
+Пустые каталоги (`data/saves`, `logs`, `stats`) JS создаёт сам через `ensureDir`.
+
+---
+
+## 7. Сборка FPC 3.3.1 `ppcrosswasm32`
+
+Нужен нативный FPC 3.2.2 и исходники trunk.
+
+```bash
+# 1) Нативный компилятор (пакет дистрибутива или fpc-3.2.2.x86_64-linux.tar)
+#    Пусть ppcx64 лежит в PATH.
+
+# 2) Исходники FPC
+git clone --depth 1 https://gitlab.com/freepascal.org/fpc/source.git fpc-src
+cd fpc-src
+
+# 3) Нативный проход (получим ppc1 и свежий RTL)
+make all FPC=$(which ppcx64) OPT=-O2
+
+# 4) Кросс wasm32-wasip1
+make all CPU_TARGET=wasm32 OS_TARGET=wasip1 FPC=$(pwd)/compiler/ppcx64
+
+# Результат:
+#   compiler/ppcrosswasm32
+#   rtl/units/wasm32-wasip1/*.ppu
+```
+
+Проверка:
+
+```bash
+./compiler/ppcrosswasm32 -iW -iTP -iTO
+# 3.3.1   wasm32   wasip1
+```
+
+Пакеты, которых нет в минимальном RTL, но которые тянет D2DF, компилируются
+отдельно в каталог `fpc-wasm-units`:
+
+| Юнит | Откуда |
+|------|--------|
+| `md5` | `packages/hash/src/md5.pp` |
+| `paszlib` | `packages/paszlib/src/paszlib.pas` |
+| `streamex` | `packages/fcl-base/src/streamex.pp` |
+| `dateutils`, `strutils` | `packages/rtl-objpas/src/inc/` |
+| `rtti` | `packages/rtl-objpas/src/inc/rtti.pp` (+ `src/wasm32`) |
+| `generics.collections` | `packages/rtl-generics/src/` |
+
+Скрипт, который это делает у нас: [tools/build-wasm.sh](tools/build-wasm.sh).
+
+Флаги игры:
+
+```
+ppcrosswasm32
+  -Twasip1
+  -dUSE_WEB
+  -dDISABLE_SOUND
+  -Fu <rtl/wasm32-wasip1>
+  -Fu <fpc-wasm-units>
+  -Fu src/{shared,nogl,engine,game,sfs,lib/enet,lib/vampimg,...}
+  -Fi <те же + nogl + vampimg>
+  -FE <objdir> -FU <objdir>
+  -o public/game/Doom2DF.wasm
+  -O1 -Xs- -XX- -n
+  -Cs16777216
+  src/game/Doom2DF.lpr
+```
+
+- `-n` — игнорировать системный `fpc.cfg` (иначе подтянется x86 RTL).
+- `-XX- -Xs-` — без smart linking: внутренний wasm-линкер FPC.
+- `-Cs16777216` — стек 16 МБ (рекурсия парсера mapdef / Imaging).
+- `-O1` — `-O2` на trunk периодически ICE.
+
+### Инкрементальная сборка сломана
+
+Повторный запуск без очистки `.ppu` ловит **ICE 200306067 в `g_gfx.pas`**.
+Всегда:
+
+```bash
+rm -rf tools/d2df-wasm-build
+bash tools/build-wasm.sh
+```
+
+Точечно можно удалить только затронутый `.o/.ppu` (например `g_system.*`)
+и перелинковать, если вы меняли один инклуд. Любая пересборка `g_gfx` —
+полная чистка.
+
+После линковки проверьте экспорты: `memory`, `_initialize`, `D2DF_*`.
+Импорты: `gl.*` (55), `wasi_snapshot_preview1.*` (28), `web.now_ms`, `web.set_size`.
+
+---
+
+## 8. Пошаговое руководство (повторить с нуля)
+
+Рабочая директория ниже — `~/d2df-web`. Подставьте свою.
+
+### Шаг 1. Исходники
+
+```bash
+mkdir -p ~/d2df-web && cd ~/d2df-web
+git clone https://github.com/Doom2D/Doom2D-Forever.git vendor/Doom2D-Forever
+# или официальный репозиторий проекта (GPL-3)
+```
+
+### Шаг 2. Бутстрап FPC и кросс wasm32-wasip1
+
+См. §7. Убедитесь, что `ppcrosswasm32 -iTO` печатает `wasip1`.
+
+### Шаг 3. Патчи движка
+
+Либо скопируйте дифф из этого репозитория (`git -C vendor/Doom2D-Forever diff`
+и неотслеживаемые `src/game/web/*`, `src/nogl/noGLWEB.inc`), либо нанесите
+изменения из §4 вручную.
+
+Чеклист после патча:
+
+- [ ] `-dUSE_WEB` компилирует `library`, не `program`
+- [ ] есть `src/game/web/system.inc` и `src/nogl/noGLWEB.inc`
+- [ ] `D2DF_Start/Tick/Key/...` с `[public, alias: '...']` и `exports`
+- [ ] `GetBinaryPath = '/'`
+- [ ] нет `e_InitWritelnDriver` на WEB
+- [ ] `PerformExecution` делает `StartSingle` и `Exit`
+- [ ] `WebKey` зовёт `g_Console_ProcessBind`
+- [ ] `formatstrf` заглушен, `USE_ASM` только x86, ENet без `external`
+- [ ] файлы сохранены в CP1251/latin-1
+
+### Шаг 4. Собрать WASM
+
+```bash
+# адаптируйте пути в tools/build-wasm.sh
+rm -rf tools/d2df-wasm-build
+bash tools/build-wasm.sh
+ls -lh public/game/Doom2DF.wasm    # ~8 МБ
+```
+
+Если компилятор орёт на отсутствующий юнит (`md5`, `dateutils`, `Generics.Collections`) —
+добавьте его в `fpc-wasm-units`, как в §7.
+
+Типичные ошибки компиляции и что делать:
+
+| Сообщение | Что |
+|-----------|-----|
+| `Can't find unit Keyboard` | не обернули `g_console` в `HEADLESS` |
+| `Can't find unit cthreads` / `BaseUnix` | не отрезали `CPUWASM32` |
+| `Illegal assembler` в Imaging | `USE_ASM` на wasm |
+| ICE `2021091801` в `utils.pas` | нужен WEB-stub `formatstrf` |
+| ICE `200306067` в `g_gfx.pas` | полная очистка objdir |
+| `external 'enet'` / linker wants libenet | макрос `libraryENet := cdecl` |
+| `APPTYPE is not supported` | предупреждение, можно игнорировать |
+
+### Шаг 5. Упаковать WAD
+
+Скачайте Windows-сборку D2DF (с сайта doom2d.org / GitHub Releases).
+Скопируйте `data`, `maps`, `wads` в `public/game/`. Соберите `manifest.json` (§6).
+
+Минимум, без которого игрок не создаётся:
+
+- `data/game.WAD`
+- `data/models/Doomer.WAD` (или любая модель; первая найденная станет default)
+- `maps/megawads/Doom2D.WAD`
+
+### Шаг 6. Написать JS-хост
+
+Минимальный HTML (без React) — достаточный скелет:
+
+```html
+<canvas id="c" width="640" height="480"></canvas>
+<script type="module">
+  import { Doom2DFEngine } from "./engine.js";
+  const canvas = document.getElementById("c");
+  const eng = new Doom2DFEngine(canvas);
+  await eng.load((p) => console.log(p.label, p.loaded));
+  canvas.addEventListener("click", () => eng.start()); // жест пользователя
+</script>
+```
+
+Перенесите `wasi.ts`, `gles1.ts`, `keys.ts`, `engine.ts` как есть, либо
+перепишите, сохранив контракт импортов из §2.
+
+Обязательные инварианты хоста:
+
+1. `web.now_ms` → `bigint`.
+2. WASI `fd_readdir` отдаёт **нижний регистр** имён.
+3. WASI filestat 64 байта, `size` по смещению 32.
+4. WebGL2 + VAO до первого `drawArrays`.
+5. Сначала `_initialize`, потом `D2DF_Start`, потом цикл `D2DF_Tick`.
+6. Клавиши — IK_* из stub, не DOM `keyCode` и не SDL scancode.
+
+### Шаг 7. Первый запуск и отладка
+
+Откройте DevTools → Console. Ожидаемые строки:
+
+```
+[d2df] CON: Welcome to Doom2D Forever 0.667
+[d2df] need to load mapdef          ← нормально, mapdef подгрузится следом
+```
+
+Дальше смотрите `gPlayer1`:
+
+```js
+window.__d2df.playerX()   // после спавна ≠ 0 (обычно 64 на MAP01)
+window.__d2df.draws()     // растёт каждый кадр (десятки тысяч / 5 с)
+```
+
+Чёрный канвас при растущих draws = GL (нет VAO / сломана MVP / alpha-test
+отбрасывает всё). Draws = 0 = Tick не рисует (игра не стартовала, exception
+в `D2DF_Start`).
+
+`Model "Doomer" not found` = сломан `FindFirst` по регистру (§5.1).
+
+`function signature mismatch` на старте = скорее всего `e_InitWritelnDriver`
+или i64/`number` у `now_ms`.
+
+`LinkError: function import web.log` = в WASM есть импорт, которого нет в
+объекте `imports.web`. Либо реализуйте, либо уберите `external` из Pascal.
+
+### Шаг 8. Проверка управления
+
+Сразу после спавна (пока игрок не упёрся в стену и не дерётся с импом):
+
+```js
+const t = window.__controlsTest;
+const x0 = t.getX();
+t.setKeys(["KeyA"]); await sleep(450);
+// x уменьшился, velX < 0
+t.setKeys([]); await sleep(80);
+t.setKeys(["KeyD"]); await sleep(450);
+// x вырос, velX > 0
+t.setKeys([]);
+```
+
+`setKeys` должен идти в `D2DF_Key`, а не в синтетический `KeyboardEvent`:
+движок читает свой `InputBuffer`, а не DOM.
+
+На MAP01 спавн `x≈64`. A упирается в левую стену (`x≈1`). D бежит вправо.
+
+---
+
+## 9. Грабли (прочитать до того, как чинить «чёрный экран»)
+
+1. **Исходники CP1251.** UTF-8 правка одного байта кириллицы в комментарии
+   ломает парсер Pascal на соседних строках. Откат `git checkout` + патч
+   через `latin-1`.
+2. **Инкрементальный FPC → ICE 200306067.** Полная чистка objdir.
+3. **`library` + `_initialize`.** Не вызывайте `_start`. Не собирайте `program`.
+4. **`now_ms` это i64.** `BigInt(Date.now())`, не `Date.now()`.
+5. **`e_InitWritelnDriver` нельзя.** Signature mismatch на `OpenFunc`.
+6. **Не финализировать лог / sys_Final на WEB.** Иначе Tick работает по
+   уничтоженному состоянию.
+7. **`g_Console_ProcessBind`, не только `KeyPress`.** Иначе персонаж стоит.
+8. **`FNMatch` регистрозависимый.** `Doomer.WAD` ≠ `*.wad`. Lower-case readdir.
+9. **WebGL2 без VAO = чёрный кадр при живых draw-call'ах.**
+10. **Квады → треугольники на стороне Pascal.** JS получает уже `GL_TRIANGLES`.
+    Не пытайтесь скармливать WebGL `GL_QUADS`.
+11. **Не эмулировать Node WASI в браузере.** Свой preview1 + память.
+12. **filestat size @ offset 32, структура 64 байта.** Частая ошибка — 48-байтовый
+    layout старых черновиков WASI.
+13. **Автостарт языка.** `gAskLanguage := False`, иначе меню блокирует MAP01.
+14. **`--no-fbo --like-win --rw-dir /`.** Другой набор аргументов ищет файлы
+    не там и включает FBO, которого нет.
+15. **Не путать с doom2d-rembo.** Другой код, другие WAD.
+
+---
+
+## 10. Что сознательно не портировалось
+
+| Подсистема | Статус | Почему |
+|------------|--------|--------|
+| Звук (FMOD / OpenAL / SDL_mixer) | выключен `DISABLE_SOUND` | нативные `.so`, декодирование; можно позже через WebAudio |
+| Сеть ENet | заглушка | нет UDP из браузера без прокси; одиночная кампания работает |
+| Holmes (in-game editor UI) | выключен | тянет SDL + FlexUI |
+| miniupnpc | выключен | нативный код |
+| FBO / bloom | `--no-fbo` | достаточно отрисовки в backbuffer канваса |
+| Полноценный GL 2.1 | не нужен | игра — ортографические квады |
+
+Карта, монстры, предметы, оружие, физика, HUD, консоль, меню — оригинальные.
+
+---
+
+## 11. Структура репозитория (этот проект)
+
+```
+vendor/Doom2D-Forever/     исходники + WEB-патчи (GPL-3)
+tools/build-wasm.sh        кросс-сборка wasm
+tools/source-main/         FPC trunk (ppcrosswasm32)
+tools/fpc322/              бутстрап FPC 3.2.2
+tools/fpc-wasm-units/      md5, paszlib, dateutils, generics, …
+tools/d2df-wasm-build/     .o/.ppu игры (можно удалять)
+public/game/Doom2DF.wasm   готовый модуль
+public/game/manifest.json  список WAD
+public/game/data|maps|wads контент Windows-релиза
+src/game/*.ts(x)           JS-хост
+src/routes/index.tsx       страница с GameView
+src/lib/og/site.json       карточка «Doom2D Forever», цвет #C44A38
+```
+
+Фронт — TanStack Start + React 19 + Tailwind v4. Для самого порта это
+неважно: хост может быть любым HTML-файлом. React здесь только ради
+оверлея Play и сенсорных кнопок.
+
+---
+
+## 12. Контрольный список «готово»
+
+- [ ] `Doom2DF.wasm` экспортирует `_initialize` и все `D2DF_*`
+- [ ] импорты только `gl`, `wasi_snapshot_preview1`, `web.{now_ms,set_size}`
+- [ ] после Play в логе нет `Can't create player`
+- [ ] `playerX ≠ 0`, draws растут
+- [ ] на канвасе виден MAP01 (коричневые стены, морпех, HUD)
+- [ ] A уменьшает X, D увеличивает X
+- [ ] мобильные кнопки жмут те же `IK_*`
+- [ ] повторная сборка после `rm -rf d2df-wasm-build` проходит
+
+Если все пункты зелёные — в браузере крутится настоящий Doom2D Forever.
