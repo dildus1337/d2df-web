@@ -7,6 +7,9 @@
 Документ фиксирует **что было сделано, зачем, какими инструментами**, и даёт
 **пошаговое руководство**, по которому человек может повторить порт самостоятельно.
 
+История изменений: [changelog.md](changelog.md). Оба файла обновляются вместе
+с кодом — см. [AGENTS.project.md](AGENTS.project.md).
+
 Исходники движка: [vendor/Doom2D-Forever](vendor/Doom2D-Forever) (GPL-3).
 Готовый модуль: [public/game/Doom2DF.wasm](public/game/Doom2DF.wasm) (~8.2 МБ).
 Официальные WAD: [public/game/](public/game/) (~26 МБ данных).
@@ -478,7 +481,7 @@ dev u64 @0 | ino u64 @8 | filetype u8 @16 | nlink u64 @24 | size u64 @32
   Всегда через `BigInt(...)`.
 - stdout → `logs[]` + `console.info('[d2df]', line)`. Кодировка лога — latin-1.
 
-### 5.2 GLES1 (`gles1.ts`)
+### 5.2 GLES1 и текстуры (`gles1.ts`)
 
 - Один шейдер: `u_mvp * vec4(a_pos,0,1)`, цвет × текстура, alpha-test через
   `discard` (`GL_GREATER` / `GEQUAL` / `NOTEQUAL`).
@@ -487,10 +490,76 @@ dev u64 @0 | ino u64 @8 | filetype u8 @16 | nlink u64 @24 | size u64 @32
   Невыровненный pointer → ручной `DataView.getFloat32` (иначе RangeError).
 - **WebGL2 + VAO.** Без `createVertexArray()`/`bindVertexArray()` атрибуты
   не привязаны к default VAO, `drawArrays` молча рисует ничего.
-- Текстуры по умолчанию `NEAREST` + `CLAMP_TO_EDGE` (NPOT + пиксель-арт).
 - FBO-импорты — заглушки, статус всегда `FRAMEBUFFER_COMPLETE`. Игра
   стартует с `--no-fbo`.
 - `UNPACK_ALIGNMENT = 1` — спрайты не кратны 4.
+- `UNPACK_PREMULTIPLY_ALPHA_WEBGL = 0`.
+
+#### Пайплайн загрузки (Pascal → GPU)
+
+`LoadTextureImg` (`e_texture.pas`) всегда собирает **RGBA**:
+
+```
+GetPixel32(img, x, y)  →  TColor32Rec (в памяти B,G,R,A)
+пишет clr.r, clr.g, clr.b, clr.a
+Y сэмплируется height-1 downto 0 (ещё один вертикальный flip)
+CreateTexture → glTexImage2D(..., nil) + glTexSubImage2D(..., pData)
+```
+
+На WEB `glLegacyNPOT := False` (`g_window.pas`): размер GPU-текстуры = размеру
+картинки, UV `u=v=1`. Паддинг до степени двойки не делается.
+
+Что лежит в WAD:
+
+| пакет | формат | альфа | типичное |
+|-------|--------|-------|----------|
+| `data/game.WAD` TEXTURES/FONTS/WEAPONS | TGA 32-bit (`desc=8`) | настоящая, A=0 у дыр | спрайты, HUD, шрифты |
+| `wads/standart.WAD` D2DTEXTURES/STDTEXTURES | TGA 24-bit | нет, GetPixel32 ставит A=255 | стены/пол MAP01 |
+| `data/models/Doomer.WAD` | TGA 32-bit + PNG | альфа | игрок; маска — отдельная текстура, красится `e_Colors` |
+
+Официальные ассеты **почти не используют magenta в RGB**. Исторический колоркей
+Doom2D `(255,0,255)` всё равно обрабатывается: на upload непрозрачный magenta
+становится A=0, шейдер дополнительно `discard` такие тексели (только если
+`GL_TEXTURE_2D` включён — незатекстуренные fill-quad'ы «нет текстуры»
+остаются видны).
+
+`e_BeginRender` включает `GL_ALPHA_TEST` + `GL_GREATER 0.0`. JS трекает enable:
+без флага тест в шейдере не применяется.
+
+#### Три бага, из-за которых MAP01 был magenta + чёрные плитки
+
+1. **Wrap.** Десктопный OpenGL 1.x по умолчанию `GL_REPEAT`. WebGL — `CLAMP_TO_EDGE`.
+   `CreateTexture` wrap не ставит. `e_DrawFill` для панелей с `width==glwidth`
+   (на WEB всегда) рисует **один** квад с целочисленными UV `(0, YCount)…(XCount, 0)`.
+   При `XCount>1` CLAMP растягивает крайний пиксель на всю панель → чёрные
+   прямоугольники там, где край текстуры тёмный. На WebGL2 default wrap =
+   `REPEAT`. На WebGL1 NPOT+REPEAT = incomplete texture (тоже чёрное), поэтому
+   там остаётся `CLAMP_TO_EDGE`.
+2. **Копия из WASM-heap.** `new Uint8Array(memory.buffer, ptr, n)` в части
+   браузеров WebGL не принимает (или отваливается, когда memory выросла и
+   старый `ArrayBuffer` detached). Нужен `heap.slice(ptr, ptr+n)` — отдельный
+   буфер — **до** `texImage2D` / `texSubImage2D`. Указатель как `ptr >>> 0`
+   (i32 приходит со знаком).
+3. **Пустой `texImage2D(..., null)`.** CreateTexture сначала аллоцирует пустую
+   текстуру, потом `texSubImage2D`. `null` на части реализаций оставляет
+   incomplete/мусор. JS заливает нулями того же формата. WebGL2 internal
+   format — sized `RGBA8`/`RGB8`, не unsized `RGBA`.
+
+Дополнительно: `GL_CLAMP` (`0x2900`) WebGL не знает — мапится в
+`CLAMP_TO_EDGE`. `glTexParameterf` для wrap/filter идёт через тот же маппинг,
+что и `glTexParameteri` (иначе `GL_REPEAT` как float `10497.0` на pname
+filter даёт `INVALID_ENUM`).
+
+Проверка: после Play `__d2df.tex()` → `{ uploads, keyed, errors, lastError }`.
+На MAP01: uploads ≈ 3700, errors = 0, magenta-пикселей на канвасе = 0.
+
+#### Отрисовка квадов
+
+`noGLWEB.inc` режет `GL_QUADS` в два треугольника **на стороне Pascal**
+(повтор v0 и v2 при 4-й вершине). `glTexCoord2f` и `glVertex2i` вызываются
+парами; оба массива проходят через тот же `AddFloatX`, индексы 1:1.
+`drawTxQuad`: UV `(0,v)` вверху слева, `(0,0)` внизу слева — вместе с
+Y-flip в `LoadTextureImg` картинка стоит правильно.
 
 ### 5.3 Движок (`engine.ts`)
 
@@ -522,8 +591,9 @@ Doom2DF --like-win --rw-dir / --con-stdout --no-fbo
    проба A=влево / D=вправо. Для 2D `getYaw = -playerX`, чтобы
    канонический тест «A увеличивает yaw» выполнялся.
 9. `window.__d2df.audio()` — счётчики loads/plays и лог `[snd]`.
+   `window.__d2df.tex()` — uploads / keyed / GL errors после загрузки текстур.
 
-### 5.3 Звук (`webaudio.ts` + jsxm)
+### 5.4 Звук (`webaudio.ts` + jsxm)
 
 Форматы в WAD:
 
@@ -535,17 +605,52 @@ Doom2DF --like-win --rw-dir / --con-stdout --no-fbo
 | `Extended Module: ` | музыка меню и карт (D2DMUS в `standart.WAD`) | jsxm (FastTracker 2, MIT) |
 | `MThd` | MIDI (редкие карты) | молчит — нет soundfont |
 
-jsxm **не бандлится**. `package.json` держит `"sideEffects": false`, и Vite
-в production выкидывает ESM-`import "./xm.js"` без экспортов — в dev-превью
-музыка есть, по задеплоенной ссылке остаются только WAV/OGG. Файлы лежат в
+На MAP01 музыка — XM «ПРОСТОТА» из `standart.WAD` (`D2DMUS`). SFX — WAV из
+`game.WAD`. Статистика типичного старта: ~346 loads (сотни WAV, десяток OGG,
+несколько XM).
+
+#### AudioContext и жест Play
+
+Браузер глушит звук без user-gesture. В том же клике Play, **до** `D2DF_Start`:
+
+1. `new AudioContext()` + `resume()`
+2. `ensureXMPlayer()` — инжект `/game/jsxm/xm.js` + `xmeffects.js`
+3. `XMPlayer.init()` цепляет тот же AudioContext
+4. только потом Pascal `gMusic.Play()` → `snd.play`
+
+`decodeAudioData` и `createBuffer` без running context бесполезны.
+
+#### Почему в превью была музыка, а по ссылке — только SFX
+
+`package.json` содержит `"sideEffects": false`. Vite в **production** выкидывает
+ESM-`import "./vendor/xm.js"`: у файла нет экспортов, бандлер считает его
+мёртвым. Dev-сервер (превью справа) модули не трясёт — музыка играет.
+Задеплоенный бандл оставлял WAV/OGG (они в `webaudio.ts` с реальными
+экспортами) и выкидывал jsxm.
+
+Исправление: jsxm **не бандлится**. Копии лежат в
 [public/game/jsxm/](public/game/jsxm/) и грузятся классическим `<script>`
-после клика Play (не strict, не tree-shake).
+после Play (не strict, не tree-shake). `src/game/vendor/xm.js` — исходник
+для справки, runtime его не импортирует.
 
-Один XM одновременно (как в оригинале: `gMusic` один). SFX микшируются
-параллельно, лимит `gMaxSimSounds` (по умолчанию 8 на один ID).
+Если всё же бандлить как ESM: в `xm.js` есть неявный глобал `row = []` —
+в strict mode `ReferenceError: row is not defined`. Нужен `var row`.
+`createScriptProcessor(4096, 0, 2)` на части браузеров мёртвый — ставить
+`(4096, 2, 2)`.
 
-Pan FMOD `-1..1` → `StereoPannerNode`. Volume `0..1` → `GainNode`.
-`gSoundLevel=75`, `gMusicLevel=65` из `g_Options_SetDefault`.
+#### Паскалевский трамплин
+
+`e_sound_web.inc` — `cdecl; external 'snd'`. Комментарий вида
+`(* ... (snd.*) *)` **закрывается на `*)` внутри `(snd.*)`** — парсер видит
+`INTERFACE expected but '.' found`. В `(* *)` нельзя писать `*)`.
+
+`Single` (pan, volume) — wasm `f32`, не i32. Буфер сэмпла копируется в JS
+на `snd.load`, затем Pascal `FreeMem`.
+
+Один XM одновременно (как `gMusic`). SFX микшируются параллельно, лимит
+`gMaxSimSounds` (по умолчанию 8 на один ID). Pan FMOD `-1..1` →
+`StereoPannerNode`. Volume `0..1` → `GainNode`. Дефолт
+`gSoundLevel=75`, `gMusicLevel=65`.
 
 ---
 
@@ -860,6 +965,20 @@ t.setKeys([]);
     и грузить `<script>`. `row = []` без `var` падает в ES-модуле, если всё
     же бандлить. Комментарии Pascal вида `(* ... (snd.*) *)` закрывают `*)`
     слишком рано — не ставить `*)` внутри `(* *)`.
+19. **Wrap текстур — REPEAT, не CLAMP_TO_EDGE.** Движок не вызывает
+    `glTexParameteri(WRAP)` для обычных текстур и ждёт дефолт OpenGL 1.x.
+    `e_DrawFill` с `XCount>1` при CLAMP рисует чёрные панели. WebGL2 → REPEAT;
+    WebGL1 NPOT + REPEAT = incomplete → чёрное, там CLAMP.
+20. **Не кормить WebGL view в WASM-memory.** `texImage2D`/`texSubImage2D`
+    только из `heap.slice(...)`. Pointer — `ptr >>> 0`. Пустой
+    `texImage2D(..., null)` заменять нулевым буфером; WebGL2 internal =
+    `RGBA8`, не unsized `RGBA`.
+21. **Magenta `(255,0,255)` — колоркей.** 24-bit TGA приходят с A=255;
+    без ключа спрайты/HUD — розовые пятна. Ключ на upload (только непрозрачный
+    magenta) + `discard` в шейдере при `u_useTex`. Незатекстуренные квады
+    TEXTURE_NONE (тоже magenta) не трогать.
+22. **`GL_CLAMP` (`0x2900`) в WebGL нет.** Мапить в `CLAMP_TO_EDGE`.
+    `glTexParameterf` для wrap/filter — через тот же integer-маппинг.
 
 ---
 
@@ -890,9 +1009,13 @@ tools/d2df-wasm-build/     .o/.ppu игры (можно удалять)
 public/game/Doom2DF.wasm   готовый модуль
 public/game/manifest.json  список WAD
 public/game/data|maps|wads контент Windows-релиза
+public/game/jsxm/          jsxm (classic <script>, не бандл)
 src/game/*.ts(x)           JS-хост
 src/routes/index.tsx       страница с GameView
 src/lib/og/site.json       карточка «Doom2D Forever», цвет #C44A38
+WEB-PORT.md                этот гайд (обновлять вместе с кодом)
+changelog.md               история пользовательских изменений
+AGENTS.project.md          правило: держать оба md в синхроне
 ```
 
 Фронт — TanStack Start + React 19 + Tailwind v4. Для самого порта это
@@ -913,5 +1036,6 @@ src/lib/og/site.json       карточка «Doom2D Forever», цвет #C44A38
 - [ ] повторная сборка после `rm -rf d2df-wasm-build` проходит
 - [ ] после Play: `__d2df.audio().loads > 0`, в логе `[snd] xm play "..."` (MAP01)
 - [ ] H (огонь) увеличивает `audio().plays`
+- [ ] стены/пол тайлятся, спрайты и HUD без magenta; `__d2df.tex().errors === 0`
 
 Если все пункты зелёные — в браузере крутится настоящий Doom2D Forever.
