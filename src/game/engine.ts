@@ -30,7 +30,7 @@ export type ControlsProbe = {
 declare global {
   interface Window {
     __controlsTest?: ControlsProbe;
-    __d2df?: { logs: () => string[]; draws: () => number; playerX: () => number; audio?: () => unknown };
+    __d2df?: { logs: () => string[]; draws: () => number; playerX: () => number; audio?: () => unknown; tex?: () => unknown };
   }
 }
 
@@ -264,6 +264,7 @@ export class Doom2DFEngine {
       draws: () => this.gles.drawCalls,
       playerX: () => this.exp?.D2DF_PlayerX() ?? 0,
       audio: () => this.audio.stats,
+      tex: () => this.gles.texStats,
     };
   }
 

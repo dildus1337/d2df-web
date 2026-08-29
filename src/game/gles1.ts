@@ -29,6 +29,16 @@ const GL_STENCIL_BUFFER_BIT = 0x00000400;
 const GL_UNSIGNED_BYTE = 0x1401;
 const GL_RGB = 0x1907;
 const GL_RGBA = 0x1908;
+const GL_CLAMP = 0x2900;
+const GL_REPEAT = 0x2901;
+const GL_CLAMP_TO_EDGE = 0x812f;
+const GL_MIRRORED_REPEAT = 0x8370;
+const GL_NEAREST = 0x2600;
+const GL_LINEAR = 0x2601;
+const GL_TEXTURE_WRAP_S = 0x2802;
+const GL_TEXTURE_WRAP_T = 0x2803;
+const GL_TEXTURE_MIN_FILTER = 0x2801;
+const GL_TEXTURE_MAG_FILTER = 0x2800;
 
 function ident(): Float32Array {
   const m = new Float32Array(16);
@@ -66,6 +76,8 @@ export class GLES1 {
   private bufPos: WebGLBuffer;
   private bufColor: WebGLBuffer;
   private bufUv: WebGLBuffer;
+  private isWebGL2: boolean;
+  private defaultWrap: number;
 
   private mv = ident();
   private proj = ident();
@@ -82,17 +94,31 @@ export class GLES1 {
   private boundTex = 0;
   private alphaFunc = GL_ALWAYS;
   private alphaRef = 0;
+  private alphaTest = false;
   private pointSize = 1;
   private vp = [0, 0, 640, 480];
   private scissor = [0, 0, 640, 480];
   private nextFbo = 1;
   private nextRbo = 1;
 
+  drawCalls = 0;
+  texStats = { uploads: 0, keyed: 0, errors: 0, lastError: 0 };
+
   constructor(gl: WebGLRenderingContext | WebGL2RenderingContext, mem: () => WebAssembly.Memory) {
     this.gl = gl;
     this.mem = mem;
+    this.isWebGL2 =
+      "texStorage2D" in gl ||
+      (typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext);
+    // Desktop OpenGL 1.x defaults to REPEAT. WebGL defaults to CLAMP_TO_EDGE, which
+    // breaks e_DrawFill tiling (integer UVs > 1). REPEAT is legal for NPOT on WebGL2;
+    // WebGL1 NPOT + REPEAT is incomplete → black, so clamp there.
+    this.defaultWrap = this.isWebGL2 ? gl.REPEAT : gl.CLAMP_TO_EDGE;
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+    if ("UNPACK_PREMULTIPLY_ALPHA_WEBGL" in gl) {
+      gl.pixelStorei((gl as WebGLRenderingContext).UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    }
     const vs = gl.createShader(gl.VERTEX_SHADER)!;
     gl.shaderSource(
       vs,
@@ -129,7 +155,14 @@ export class GLES1 {
       uniform int u_alphaFunc;
       void main() {
         vec4 c = v_color;
-        if (u_useTex > 0.5) c *= texture2D(u_tex, v_uv);
+        if (u_useTex > 0.5) {
+          vec4 t = texture2D(u_tex, v_uv);
+          // Doom2D color key (opaque magenta). Desktop GL never did this in
+          // the shader, but 24-bit TGA leftovers still use it, and a WASM
+          // upload that drops alpha would otherwise paint magenta blobs.
+          if (t.r > 0.99 && t.g < 0.02 && t.b > 0.99) discard;
+          c *= t;
+        }
         if (u_alphaFunc == 1) { if (c.a <= u_alphaRef) discard; }
         else if (u_alphaFunc == 2) { if (c.a < u_alphaRef) discard; }
         else if (u_alphaFunc == 3) { if (c.a == u_alphaRef) discard; }
@@ -171,10 +204,7 @@ export class GLES1 {
       const vao = (gl as WebGL2RenderingContext).createVertexArray();
       (gl as WebGL2RenderingContext).bindVertexArray(vao);
     }
-    this.drawCalls = 0;
   }
-
-  drawCalls = 0;
 
   private heap(): Uint8Array {
     return new Uint8Array(this.mem().buffer);
@@ -186,6 +216,86 @@ export class GLES1 {
 
   private u32(ptr: number, n: number, v: number) {
     new DataView(this.mem().buffer).setUint32(ptr + n * 4, v >>> 0, true);
+  }
+
+  /** Copy texels out of WASM memory. WebGL rejects views into a wasm ArrayBuffer in some browsers. */
+  private copyHeap(ptr: number, nbytes: number): Uint8Array {
+    const off = ptr >>> 0;
+    const heap = new Uint8Array(this.mem().buffer);
+    if (off + nbytes > heap.byteLength) {
+      return new Uint8Array(Math.max(0, nbytes));
+    }
+    return heap.slice(off, off + nbytes);
+  }
+
+  /**
+   * Doom2D color-key: opaque magenta (255,0,255) → alpha 0.
+   * 24-bit TGA uploads have A=255; 32-bit assets already store real alpha.
+   * RGB sources are promoted to RGBA so the key can live in A.
+   */
+  private applyColorKey(src: Uint8Array, format: number): { data: Uint8Array; format: number; keyed: number } {
+    let keyed = 0;
+    if (format === GL_RGB) {
+      const n = (src.length / 3) | 0;
+      const out = new Uint8Array(n * 4);
+      for (let i = 0, p = 0, q = 0; i < n; i++, p += 3, q += 4) {
+        const r = src[p],
+          g = src[p + 1],
+          b = src[p + 2];
+        out[q] = r;
+        out[q + 1] = g;
+        out[q + 2] = b;
+        if (r === 255 && g === 0 && b === 255) {
+          out[q + 3] = 0;
+          keyed++;
+        } else {
+          out[q + 3] = 255;
+        }
+      }
+      return { data: out, format: GL_RGBA, keyed };
+    }
+    if (format === GL_RGBA) {
+      for (let i = 0; i + 3 < src.length; i += 4) {
+        if (src[i] === 255 && src[i + 1] === 0 && src[i + 2] === 255 && src[i + 3] !== 0) {
+          src[i + 3] = 0;
+          keyed++;
+        }
+      }
+      return { data: src, format: GL_RGBA, keyed };
+    }
+    return { data: src, format, keyed: 0 };
+  }
+
+  private glFormat(format: number): number {
+    return format === GL_RGB ? this.gl.RGB : this.gl.RGBA;
+  }
+
+  private glInternal(format: number): number {
+    const gl = this.gl;
+    if (this.isWebGL2) {
+      const g2 = gl as WebGL2RenderingContext;
+      return format === GL_RGB ? g2.RGB8 : g2.RGBA8;
+    }
+    return format === GL_RGB ? gl.RGB : gl.RGBA;
+  }
+
+  private mapTexParam(param: number): number {
+    const gl = this.gl;
+    if (param === GL_NEAREST) return gl.NEAREST;
+    if (param === GL_LINEAR) return gl.LINEAR;
+    if (param === GL_REPEAT) return gl.REPEAT;
+    if (param === GL_CLAMP_TO_EDGE) return gl.CLAMP_TO_EDGE;
+    if (param === GL_CLAMP) return gl.CLAMP_TO_EDGE;
+    if (param === GL_MIRRORED_REPEAT) return gl.MIRRORED_REPEAT;
+    return param;
+  }
+
+  private noteError() {
+    const err = this.gl.getError();
+    if (err) {
+      this.texStats.errors++;
+      this.texStats.lastError = err;
+    }
   }
 
   private floats(ptr: number, count: number, stride: number, size: number): Float32Array {
@@ -244,9 +354,7 @@ export class GLES1 {
         else if (cap === GL_SCISSOR_TEST) s.gl.enable(s.gl.SCISSOR_TEST);
         else if (cap === GL_DEPTH_TEST) s.gl.enable(s.gl.DEPTH_TEST);
         else if (cap === GL_STENCIL_TEST) s.gl.enable(s.gl.STENCIL_TEST);
-        else if (cap === GL_ALPHA_TEST) {
-          /* shader */
-        }
+        else if (cap === GL_ALPHA_TEST) s.alphaTest = true;
       },
       glDisable: (cap: number) => {
         if (cap === GL_TEXTURE_2D) s.texEnabled = false;
@@ -254,11 +362,13 @@ export class GLES1 {
         else if (cap === GL_SCISSOR_TEST) s.gl.disable(s.gl.SCISSOR_TEST);
         else if (cap === GL_DEPTH_TEST) s.gl.disable(s.gl.DEPTH_TEST);
         else if (cap === GL_STENCIL_TEST) s.gl.disable(s.gl.STENCIL_TEST);
+        else if (cap === GL_ALPHA_TEST) s.alphaTest = false;
       },
       glIsEnabled: (cap: number) => {
         if (cap === GL_TEXTURE_2D) return s.texEnabled ? 1 : 0;
         if (cap === GL_BLEND) return s.gl.isEnabled(s.gl.BLEND) ? 1 : 0;
         if (cap === GL_SCISSOR_TEST) return s.gl.isEnabled(s.gl.SCISSOR_TEST) ? 1 : 0;
+        if (cap === GL_ALPHA_TEST) return s.alphaTest ? 1 : 0;
         return 0;
       },
       glIsTexture: (t: number) => (s.textures.has(t) ? 1 : 0),
@@ -414,22 +524,22 @@ export class GLES1 {
           s.gl.bindTexture(s.gl.TEXTURE_2D, tex);
           s.gl.texParameteri(s.gl.TEXTURE_2D, s.gl.TEXTURE_MIN_FILTER, s.gl.NEAREST);
           s.gl.texParameteri(s.gl.TEXTURE_2D, s.gl.TEXTURE_MAG_FILTER, s.gl.NEAREST);
-          s.gl.texParameteri(s.gl.TEXTURE_2D, s.gl.TEXTURE_WRAP_S, s.gl.CLAMP_TO_EDGE);
-          s.gl.texParameteri(s.gl.TEXTURE_2D, s.gl.TEXTURE_WRAP_T, s.gl.CLAMP_TO_EDGE);
+          s.gl.texParameteri(s.gl.TEXTURE_2D, s.gl.TEXTURE_WRAP_S, s.defaultWrap);
+          s.gl.texParameteri(s.gl.TEXTURE_2D, s.gl.TEXTURE_WRAP_T, s.defaultWrap);
           s.u32(ptr, i, id);
         }
       },
       glTexEnvi: () => {},
-      glTexParameterf: (target: number, pname: number, param: number) => {
-        s.gl.texParameterf(s.gl.TEXTURE_2D, pname, param);
+      glTexParameterf: (_t: number, pname: number, param: number) => {
+        const p = s.mapTexParam(param | 0);
+        if (pname === GL_TEXTURE_WRAP_S || pname === GL_TEXTURE_WRAP_T || pname === GL_TEXTURE_MIN_FILTER || pname === GL_TEXTURE_MAG_FILTER) {
+          s.gl.texParameteri(s.gl.TEXTURE_2D, pname, p);
+        } else {
+          s.gl.texParameterf(s.gl.TEXTURE_2D, pname, param);
+        }
       },
       glTexParameteri: (_t: number, pname: number, param: number) => {
-        let p = param;
-        if (p === 0x2600) p = s.gl.NEAREST;
-        else if (p === 0x2601) p = s.gl.LINEAR;
-        else if (p === 0x2901) p = s.gl.REPEAT;
-        else if (p === 0x812f) p = s.gl.CLAMP_TO_EDGE;
-        s.gl.texParameteri(s.gl.TEXTURE_2D, pname, p);
+        s.gl.texParameteri(s.gl.TEXTURE_2D, pname, s.mapTexParam(param));
       },
       glTexImage2D: (
         _t: number,
@@ -442,23 +552,34 @@ export class GLES1 {
         type: number,
         pixels: number,
       ) => {
-        const fmt = format === GL_RGB ? s.gl.RGB : s.gl.RGBA;
+        if (w <= 0 || h <= 0) return;
         const bpp = format === GL_RGB ? 3 : 4;
-        let src: ArrayBufferView | null = null;
-        if (pixels && w > 0 && h > 0) {
-          src = new Uint8Array(s.mem().buffer, pixels, w * h * bpp);
+        let srcFmt = format === GL_RGB ? GL_RGB : GL_RGBA;
+        let src: Uint8Array;
+        if (pixels) {
+          const copied = s.copyHeap(pixels, w * h * bpp);
+          const keyed = s.applyColorKey(copied, srcFmt);
+          src = keyed.data;
+          srcFmt = keyed.format;
+          s.texStats.keyed += keyed.keyed;
+        } else {
+          // Desktop GL leaves this undefined; WebGL treats null as 0-fill only
+          // sometimes. Allocate zeros so a following texSubImage2D is complete.
+          src = new Uint8Array(w * h * (srcFmt === GL_RGB ? 3 : 4));
         }
         s.gl.texImage2D(
           s.gl.TEXTURE_2D,
           level,
-          fmt,
+          s.glInternal(srcFmt),
           w,
           h,
           border,
-          fmt,
+          s.glFormat(srcFmt),
           s.gl.UNSIGNED_BYTE,
           src,
         );
+        s.texStats.uploads++;
+        s.noteError();
       },
       glTexSubImage2D: (
         _t: number,
@@ -471,10 +592,26 @@ export class GLES1 {
         type: number,
         pixels: number,
       ) => {
-        const fmt = format === GL_RGB ? s.gl.RGB : s.gl.RGBA;
+        if (!pixels || w <= 0 || h <= 0) return;
         const bpp = format === GL_RGB ? 3 : 4;
-        const src = new Uint8Array(s.mem().buffer, pixels, w * h * bpp);
-        s.gl.texSubImage2D(s.gl.TEXTURE_2D, level, x, y, w, h, fmt, s.gl.UNSIGNED_BYTE, src);
+        let srcFmt = format === GL_RGB ? GL_RGB : GL_RGBA;
+        const copied = s.copyHeap(pixels, w * h * bpp);
+        const keyed = s.applyColorKey(copied, srcFmt);
+        srcFmt = keyed.format;
+        s.texStats.keyed += keyed.keyed;
+        s.gl.texSubImage2D(
+          s.gl.TEXTURE_2D,
+          level,
+          x,
+          y,
+          w,
+          h,
+          s.glFormat(srcFmt),
+          s.gl.UNSIGNED_BYTE,
+          keyed.data,
+        );
+        s.texStats.uploads++;
+        s.noteError();
       },
       glDeleteTextures: (n: number, ptr: number) => {
         const dv = new DataView(s.mem().buffer);
@@ -535,9 +672,11 @@ export class GLES1 {
     gl.uniform1f(this.uUseTex, this.texEnabled && this.boundTex ? 1 : 0);
     gl.uniform1f(this.uAlphaRef, this.alphaRef);
     let af = 0;
-    if (this.alphaFunc === GL_GREATER) af = 1;
-    else if (this.alphaFunc === GL_GEQUAL) af = 2;
-    else if (this.alphaFunc === GL_NOTEQUAL) af = 3;
+    if (this.alphaTest) {
+      if (this.alphaFunc === GL_GREATER) af = 1;
+      else if (this.alphaFunc === GL_GEQUAL) af = 2;
+      else if (this.alphaFunc === GL_NOTEQUAL) af = 3;
+    }
     gl.uniform1i(this.uAlphaFunc, af);
     gl.uniform1f(this.uPointSize, this.pointSize);
 
