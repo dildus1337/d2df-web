@@ -2,6 +2,7 @@ import { GLES1 } from "./gles1";
 import { codeToIk } from "./keys";
 import { WasiExit, WasiFs } from "./wasi";
 import { WebAudio } from "./webaudio";
+import { ENetBridge } from "./enet";
 
 export type LoadProgress = { loaded: number; total: number; label: string };
 
@@ -30,7 +31,7 @@ export type ControlsProbe = {
 declare global {
   interface Window {
     __controlsTest?: ControlsProbe;
-    __d2df?: { logs: () => string[]; draws: () => number; playerX: () => number; audio?: () => unknown; tex?: () => unknown };
+    __d2df?: { logs: () => string[]; draws: () => number; playerX: () => number; audio?: () => unknown; tex?: () => unknown; net?: () => unknown };
   }
 }
 
@@ -72,6 +73,7 @@ export class Doom2DFEngine {
   private gles: GLES1;
   private wasi: WasiFs;
   private audio: WebAudio;
+  private enet: ENetBridge;
   private exp: Exports | null = null;
   private raf = 0;
   private running = false;
@@ -98,8 +100,10 @@ export class Doom2DFEngine {
     this.wasi = new WasiFs(GAME_ARGS, ["HOME=/", "USER=doom2d"]);
     this.gles = new GLES1(gl, () => this.exp!.memory);
     this.audio = new WebAudio();
+    this.enet = new ENetBridge(() => this.exp!.memory);
     this.wasi.attach(() => this.exp!.memory);
     this.audio.attach(() => this.exp!.memory);
+    this.enet.attach(() => this.exp!.memory);
 
     this.keyDown = (e) => {
       if (e.repeat) return;
@@ -201,6 +205,20 @@ export class Doom2DFEngine {
         "web",
         {
           now_ms: () => BigInt(Date.now()),
+          log: (ptr: number) => {
+            try {
+              const h = new Uint8Array(this.exp!.memory.buffer);
+              let i = ptr >>> 0;
+              const chars: number[] = [];
+              while (i < h.length && h[i] !== 0 && chars.length < 400) {
+                chars.push(h[i]);
+                i++;
+              }
+              console.info("[d2df]", new TextDecoder("latin1").decode(Uint8Array.from(chars)));
+            } catch {
+              /* ignore */
+            }
+          },
           set_size: (w: number, h: number) => {
             const cw = Math.max(320, w | 0);
             const ch = Math.max(240, h | 0);
@@ -214,6 +232,7 @@ export class Doom2DFEngine {
         new Set(["now_ms"]),
       ),
       snd: wrapNs("snd", this.audio.imports() as unknown as WebAssembly.ModuleImports, new Set()),
+      enet: wrapNs("enet", this.enet.imports() as unknown as WebAssembly.ModuleImports, new Set()),
     };
 
     const inst = await WebAssembly.instantiate(wasmBuf, imports);
@@ -265,6 +284,7 @@ export class Doom2DFEngine {
       playerX: () => this.exp?.D2DF_PlayerX() ?? 0,
       audio: () => this.audio.stats,
       tex: () => this.gles.texStats,
+      net: () => this.enet.stats,
     };
   }
 

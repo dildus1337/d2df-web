@@ -8,7 +8,21 @@
 
 ## Unreleased
 
-_(сюда пишутся правки, которые ещё не в `main`)_
+### Добавлено — мультиплеер (ветка `feature/multiplayer-enet-relay`)
+
+- Браузерный клиент говорит с **нативными серверами Doom2D Forever**
+  (протокол `NET_PROTOCOL_VER = 188`) через посредника WebSocket/HTTP ↔ UDP.
+- `g_net.pas` / `g_netmaster.pas` не переписывались: Pascal вызывает те же
+  `enet_*`, тела — трамплины в `ENet-Pascal/enet.pp` → WASM-модуль `enet` →
+  TypeScript ENet 1.3 ([src/game/enet.ts](src/game/enet.ts)).
+- Релей: [tools/udp-relay.mjs](tools/udp-relay.mjs). В превью он висит на
+  том же `:8080` (`/net/open|send|recv|resolve` и `ws /net/udp`).
+  Vercel UDP не держит — для опубликованной ссылки нужен отдельный
+  `node tools/udp-relay.mjs` и `VITE_UDP_RELAY`.
+- Recv идёт синхронным HTTP long-poll: Pascal в `g_Net_Connect` крутится в
+  WASM-потоке, `WebSocket.onmessage` там не доставляется.
+- `ProcessLoading` на WEB делает `sys_Delay(16)`, иначе коннект DOS-ит релей.
+- Хостинг из браузера и LAN-broadcast сознательно не делались.
 
 ## 2026-08-29
 

@@ -1,0 +1,268 @@
+/** Browser side of the HTTP ↔ UDP datagram relay.
+ *
+ * Recv is always synchronous HTTP (so Pascal busy-loops in g_Net_Connect /
+ * map download still see packets: WASM occupies the JS thread, WS onmessage
+ * would never fire). Send prefers WebSocket when it is already open.
+ */
+
+const MAGIC = 0xdf;
+const VER = 0x01;
+const OP_SEND = 0x01;
+const OP_CLOSE = 0x02;
+const OP_RECV = 0x03;
+
+export type Datagram = { host: number; port: number; data: Uint8Array };
+
+function relayOrigin(): string {
+  const env = (import.meta as { env?: Record<string, string> }).env;
+  const configured = env?.VITE_UDP_RELAY;
+  if (configured) return configured.replace(/\/$/, "");
+  if (typeof window === "undefined") return "";
+  return window.location.origin;
+}
+
+function wsUrl(): string {
+  const origin = relayOrigin();
+  if (origin.startsWith("https:")) return origin.replace(/^https:/, "wss:") + "/net/udp";
+  if (origin.startsWith("http:")) return origin.replace(/^http:/, "ws:") + "/net/udp";
+  if (typeof window !== "undefined" && window.location.protocol === "https:") {
+    return `wss://${window.location.host}/net/udp`;
+  }
+  return `ws://${typeof window !== "undefined" ? window.location.host : "localhost:8080"}/net/udp`;
+}
+
+function encodeSend(host: number, port: number, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(11 + payload.length);
+  out[0] = MAGIC;
+  out[1] = VER;
+  out[2] = OP_SEND;
+  const v = new DataView(out.buffer);
+  v.setUint32(3, host >>> 0);
+  v.setUint16(7, port & 0xffff);
+  v.setUint16(9, payload.length & 0xffff);
+  out.set(payload, 11);
+  return out;
+}
+
+function decodeFrames(buf: Uint8Array): Datagram[] {
+  const out: Datagram[] = [];
+  let i = 0;
+  while (i + 11 <= buf.length) {
+    if (buf[i] !== MAGIC || buf[i + 1] !== VER || buf[i + 2] !== OP_RECV) break;
+    const v = new DataView(buf.buffer, buf.byteOffset + i, buf.length - i);
+    const host = v.getUint32(3);
+    const port = v.getUint16(7);
+    const len = v.getUint16(9);
+    if (i + 11 + len > buf.length) break;
+    out.push({ host, port, data: buf.slice(i + 11, i + 11 + len) });
+    i += 11 + len;
+  }
+  return out;
+}
+
+/** Sync XHR body as bytes. responseType=arraybuffer is illegal on sync XHR. */
+function xhrBytes(xhr: XMLHttpRequest): Uint8Array {
+  const t = xhr.responseText || "";
+  const out = new Uint8Array(t.length);
+  for (let i = 0; i < t.length; i++) out[i] = t.charCodeAt(i) & 0xff;
+  return out;
+}
+
+function syncXHR(method: string, url: string, body?: Uint8Array | null, timeoutMs = 0): Uint8Array {
+  const xhr = new XMLHttpRequest();
+  xhr.open(method, url, false);
+  xhr.overrideMimeType("text/plain; charset=x-user-defined");
+  if (timeoutMs > 0) xhr.timeout = timeoutMs + 400;
+  if (body && body.length) {
+    xhr.setRequestHeader("content-type", "application/octet-stream");
+    const copy = body.slice();
+    xhr.send(copy.buffer);
+  } else {
+    xhr.send(null);
+  }
+  if (xhr.status === 204) return new Uint8Array(0);
+  if (xhr.status < 200 || xhr.status >= 300) {
+    throw new Error(`relay ${method} ${url} → ${xhr.status}`);
+  }
+  return xhrBytes(xhr);
+}
+
+function syncJSON(method: string, url: string): unknown {
+  const xhr = new XMLHttpRequest();
+  xhr.open(method, url, false);
+  xhr.send(null);
+  if (xhr.status < 200 || xhr.status >= 300) {
+    throw new Error(`relay ${method} ${url} → ${xhr.status}`);
+  }
+  return JSON.parse(xhr.responseText || "{}");
+}
+
+export class RelayDatagramSocket {
+  id = 0;
+  private ws: WebSocket | null = null;
+  private incoming: Datagram[] = [];
+  private origin: string;
+  stats = { sent: 0, recv: 0, poll: 0, ws: false, open: false };
+
+  constructor() {
+    this.origin = relayOrigin();
+  }
+
+  open(): boolean {
+    if (this.id) return true;
+    try {
+      const r = syncJSON("POST", `${this.origin}/net/open`) as { id?: number };
+      if (!r?.id) return false;
+      this.id = r.id | 0;
+      this.stats.open = true;
+      this.attachWs();
+      return true;
+    } catch (err) {
+      console.warn("[udp-relay] open failed", err);
+      return false;
+    }
+  }
+
+  private attachWs() {
+    try {
+      const ws = new WebSocket(wsUrl());
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        this.stats.ws = true;
+        try {
+          ws.send(JSON.stringify({ v: 1, id: this.id }));
+        } catch {
+          /* ignore */
+        }
+      };
+      // Recv path is HTTP long-poll (WASM may be spinning). Ignore WS datagrams
+      // so they cannot duplicate packets already drained via /net/recv.
+      ws.onclose = () => {
+        this.stats.ws = false;
+        this.ws = null;
+      };
+      ws.onerror = () => {
+        this.stats.ws = false;
+      };
+      this.ws = ws;
+    } catch (err) {
+      console.warn("[udp-relay] ws failed, HTTP only", err);
+    }
+  }
+
+  close() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        const out = new Uint8Array(3);
+        out[0] = MAGIC;
+        out[1] = VER;
+        out[2] = OP_CLOSE;
+        this.ws.send(out);
+        this.ws.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.ws = null;
+    if (this.id) {
+      try {
+        syncXHR("POST", `${this.origin}/net/close/${this.id}`);
+      } catch {
+        /* ignore */
+      }
+    }
+    this.id = 0;
+    this.stats.open = false;
+    this.incoming.length = 0;
+  }
+
+  send(host: number, port: number, payload: Uint8Array): number {
+    if (!this.id && !this.open()) return -1;
+    const frame = encodeSend(host >>> 0, port & 0xffff, payload);
+    const ws = this.ws;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(frame);
+        this.stats.sent++;
+        return payload.length;
+      } catch {
+        /* fall through */
+      }
+    }
+    try {
+      syncXHR("POST", `${this.origin}/net/send/${this.id}`, frame);
+      this.stats.sent++;
+      return payload.length;
+    } catch (err) {
+      console.warn("[udp-relay] send", err);
+      return -1;
+    }
+  }
+
+  recv(waitMs = 0): Datagram | null {
+    if (this.incoming.length) {
+      this.stats.recv++;
+      return this.incoming.shift()!;
+    }
+    if (!this.id && !this.open()) return null;
+    const wait = Math.max(0, Math.min(1000, waitMs | 0));
+    try {
+      this.stats.poll++;
+      const raw = syncXHR("GET", `${this.origin}/net/recv/${this.id}?wait=${wait}`, null, wait);
+      const frames = decodeFrames(raw);
+      for (const f of frames) this.incoming.push(f);
+    } catch {
+      /* empty */
+    }
+    if (this.incoming.length) {
+      this.stats.recv++;
+      return this.incoming.shift()!;
+    }
+    return null;
+  }
+
+  resolve(hostname: string): number {
+    const dotted = parseIPv4(hostname);
+    if (dotted !== null) return dotted;
+    try {
+      const r = syncJSON("GET", `${this.origin}/net/resolve?host=${encodeURIComponent(hostname)}`) as {
+        bytes?: number[];
+      };
+      if (r?.bytes && r.bytes.length === 4) {
+        return (
+          ((r.bytes[0] & 0xff) << 24) |
+          ((r.bytes[1] & 0xff) << 16) |
+          ((r.bytes[2] & 0xff) << 8) |
+          (r.bytes[3] & 0xff)
+        ) >>> 0;
+      }
+    } catch (err) {
+      console.warn("[udp-relay] resolve", hostname, err);
+    }
+    return 0;
+  }
+}
+
+export function parseIPv4(host: string): number | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host.trim());
+  if (!m) return null;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if ([a, b, c, d].some((x) => x > 255)) return null;
+  return ((a << 24) | (b << 16) | (c << 8) | d) >>> 0;
+}
+
+export function delayMs(ms: number, pump?: () => void) {
+  const until = Date.now() + Math.max(0, ms | 0);
+  while (Date.now() < until) {
+    pump?.();
+    const left = until - Date.now();
+    if (left <= 0) break;
+    const spin = Date.now() + Math.min(8, left);
+    while (Date.now() < spin) {
+      /* cap busy-loop poll rate */
+    }
+  }
+}

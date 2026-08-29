@@ -26,7 +26,7 @@ Doom2D Forever — модульный движок. Уже есть сменны
 | Рендер | `USE_OPENGL`, `USE_GLES1`, `USE_GLSTUB` | `USE_GLWEB` → [src/nogl/noGLWEB.inc](vendor/Doom2D-Forever/src/nogl/noGLWEB.inc) |
 | Ввод | SDL2 scancodes / stub IK_* | stub IK_* (`e_input_stub.inc`) |
 | Звук | FMOD / OpenAL / SDL_mixer | `USE_WEBSOUND` → [e_sound_web.inc](vendor/Doom2D-Forever/src/engine/e_sound_web.inc) + [webaudio.ts](src/game/webaudio.ts) |
-| Сеть | ENet (нативный `.so`/`.dll`) | макрос без `external` + Pascal-заглушки всех `enet_*` |
+| Сеть | ENet (нативный `.so`/`.dll`) | `g_net.pas` без изменений + JS ENet 1.3 + UDP-relay |
 
 Игра рисует immediate-mode OpenGL (`glBegin(GL_QUADS)` / `glVertex2f` / `glEnd`).
 WebGL этого не умеет. Паскалевский слой `noGLWEB` собирает квады в vertex arrays
@@ -52,7 +52,7 @@ WebGL этого не умеет. Паскалевский слой `noGLWEB` с
 │                                                                 │
 │  1. fetch /game/manifest.json + WAD + Doom2DF.wasm              │
 │  2. WasiFs.putFile(...)  — in-memory VFS                        │
-│  3. WebAssembly.instantiate(imports: wasi + gl + web + snd)     │
+│  3. WebAssembly.instantiate(imports: wasi + gl + web + snd + enet)│
 │  4. exports._initialize()     ← reactor, не _start              │
 │  5. exports.D2DF_Start()      ← Main + StartSingle(MAP01)       │
 │  6. requestAnimationFrame → D2DF_Tick()                         │
@@ -60,12 +60,7 @@ WebGL этого не умеет. Паскалевский слой `noGLWEB` с
 └──────────────┬──────────────────────────────────────────────────┘
                │ imports                          ▲ exports
                ▼                                  │
-┌──────────────────────────┐    ┌─────────────────────────────────┐
-│ wasi_snapshot_preview1   │    │ memory, _initialize             │
-│  (28 функций, свой FS)   │    │ D2DF_Start / Tick / Key / Char  │
-│ gl  (55 GLES1-подобных)  │    │ D2DF_Resize / PlayerX / VelX    │
-│ web.now_ms : i64         │    │ wasiAlloc / wasiFree            │
-│ web.set_size(w,h)        │    └─────────────────────────────────┘
+│ enet (ENet 1.3 client)   │    └─────────────────────────────────┘
 └──────────────────────────┘
                │
                ▼
@@ -367,29 +362,65 @@ JS дальше сам дергает `ProcessMessage` через `D2DF_Tick`.
 {$ENDIF}
 ```
 
-**Сам биндинг** `src/lib/enet/ENet-Pascal/enet.pp` (сабмодуль, +293 строки) —
-платформенные куски, которых на wasm32 нет:
+**Сам биндинг** `src/lib/enet/ENet-Pascal/enet.pp` (сабмодуль) —
 
 1. `uses` без `WinSock2` / `BaseUnix, Sockets`.
-2. `ENetSocketSet = cint` вместо `TFDSet` (структура fd_set с libc).
-3. Байт-своп через `NtoBE` / `BEtoN` вместо `htons` / `ntohl`.
-4. `ENET_SOCKETSET_*` — no-op (`EMPTY` обнуляет, `CHECK` всегда `False`).
-5. Полные Pascal-тела всех `enet_*` под `{$IFDEF USE_WEB}` (`{$CALLING cdecl}`):
+2. `ENetSocketSet = cint` вместо `TFDSet`.
+3. Байт-своп через `NtoBE` / `BEtoN`.
+4. `ENET_SOCKETSET_*` — no-op.
+5. Тела `enet_*` под `{$IFDEF USE_WEB}`: выделяют настоящие `ENetHost` /
+   `ENetPeer` / `ENetPacket` в куче WASM (`GetMem`) и зовут импорты модуля
+   `enet`. `g_net.pas` читает `event.kind/peer/packet`, `packet^.data`,
+   `peer^.address` — поэтому это не «ручки», а реальные записи.
 
-| Группа | Поведение заглушки |
-|--------|-------------------|
-| `enet_initialize` / `deinitialize` / `linked_version` | успех, версия из констант |
-| `enet_socket_create` / `accept` | `ENET_SOCKET_NULL` |
-| `enet_socket_bind` / `listen` / `connect` / `send` / `receive` | `-1` |
-| `enet_host_create` / `enet_host_connect` / `enet_packet_create` | `nil` |
-| `enet_host_service` / `enet_host_check_events` | `0` (нет событий) |
-| `enet_peer_*` / `enet_address_*` | no-op / `-1` / `nil` |
+Готовый файл: [tools/patches/ENet-Pascal-enet.pp](tools/patches/ENet-Pascal-enet.pp)
+(скопировать в сабмодуль перед сборкой). Задержка в loading-цикле:
+[tools/patches/g_window-web-delay.patch](tools/patches/g_window-web-delay.patch).
 
-Одиночная кампания ENet почти не трогает: `initialize` возвращает 0, хост
-не создаётся. UDP из браузера всё равно нет — сеть сознательно не портирована.
+#### Мультиплеер: JS ENet 1.3 + UDP-релей
 
-Повторить порт без этих тел нельзя: после снятия `external` компилятор требует
-implementation каждого `enet_*`. Не забудьте патч **сабмодуля**
+Браузер не шлёт UDP. Нативный сервер D2DF говорит только ENet 1.3.17 / порт
+25666 / `connect data = 188`. Значит:
+
+```
+WASM g_net.pas  →  Pascal enet_*  →  JS src/game/enet.ts
+                                        │
+                                        │  датаграммы ENet 1.3
+                                        ▼
+                              HTTP/WS  /net/*  (этот же origin в превью)
+                                        │
+                                        ▼
+                              tools/udp-relay.mjs  (один UDP-сокет на сессию)
+                                        │
+                                        ▼
+                              dfms.doom2d.org:25665 / игровой :25666
+```
+
+Посредник **не** переводит игровой протокол: он тупо таскает датаграммы.
+Сервер видит обычный ENet-клиент с IP релея.
+
+Протокол релея (кадр):
+
+```
+SEND  [0xDF][0x01][0x01][host u32 BE][port u16 BE][len u16 BE][payload]
+RECV  [0xDF][0x01][0x03][host u32 BE][port u16 BE][len u16 BE][payload]
+CLOSE [0xDF][0x01][0x02]
+```
+
+HTTP: `POST /net/open`, `POST /net/send/:id`, `GET /net/recv/:id?wait=ms`,
+`GET /net/resolve?host=`, `POST /net/close/:id`. WS `/net/udp` — только для
+отправки (приём всегда sync XHR: Pascal крутится в `g_Net_Connect` /
+скачивании карты и не возвращается в event loop, `onmessage` не стреляет).
+
+Dev: Vite-плагин [scripts/udp-relay-plugin.mjs](scripts/udp-relay-plugin.mjs)
+вешает релей на `:8080`. Прод (Vercel): serverless UDP не умеет, запускайте
+`node tools/udp-relay.mjs` (PORT=8088) и `VITE_UDP_RELAY=https://relay...`.
+
+В игре: Esc → меню → Network. Список серверов идёт на `dfms.doom2d.org:25665`
+тем же ENet. Хостинг из браузера и LAN-broadcast не делались.
+
+Повторить порт без тел `enet_*` нельзя: после снятия `external` компилятор
+требует implementation каждого `enet_*`. Не забудьте патч **сабмодуля**
 `ENet-Pascal`, не только обёртки.
 
 #### `src/lib/vampimg/ImagingUtility.pas`
@@ -814,7 +845,8 @@ git clone https://github.com/Doom2D/Doom2D-Forever.git vendor/Doom2D-Forever
 - [ ] `PerformExecution` делает `StartSingle` и `Exit`
 - [ ] `WebKey` зовёт `g_Console_ProcessBind`
 - [ ] `formatstrf` заглушен, `USE_ASM` только x86
-- [ ] ENet: `libraryENet := cdecl` **и** заглушки в `ENet-Pascal/enet.pp`
+- [ ] ENet: `libraryENet := cdecl` **и** трамплины в `ENet-Pascal/enet.pp`
+      (не заглушки) + JS-модуль `enet` + релей `/net`
 - [ ] файлы сохранены в CP1251/latin-1
 
 ### Шаг 4. Собрать WASM
@@ -953,9 +985,12 @@ t.setKeys([]);
 13. **Автостарт языка.** `gAskLanguage := False`, иначе меню блокирует MAP01.
 14. **`--no-fbo --like-win --rw-dir /`.** Другой набор аргументов ищет файлы
     не там и включает FBO, которого нет.
-15. **ENet — два файла.** Снять `external` недостаточно: в сабмодуле
+15. **ENet — два файла и релей.** Снять `external` недостаточно: в сабмодуле
     `ENet-Pascal/enet.pp` нужны отказ от `WinSock2`/`BaseUnix` и тела всех
-    `enet_*`. Иначе «Can't find unit BaseUnix» или undefined reference.
+    `enet_*` (теперь трамплины в JS, не заглушки). Иначе «Can't find unit
+    BaseUnix» или undefined reference. Браузерный UDP = HTTP/WS-посредник
+    [tools/udp-relay.mjs](tools/udp-relay.mjs); без него `host_create` откроет
+    сессию и сразу получит ошибку релей.
 16. **Не путать с doom2d-rembo.** Другой код, другие WAD.
 17. **AudioContext только в клике Play.** Создать/resume до `D2DF_Start`, иначе
     autoplay policy глушит и музыку, и SFX. `decodeAudioData` без running
@@ -979,6 +1014,14 @@ t.setKeys([]);
     TEXTURE_NONE (тоже magenta) не трогать.
 22. **`GL_CLAMP` (`0x2900`) в WebGL нет.** Мапить в `CLAMP_TO_EDGE`.
     `glTexParameterf` для wrap/filter — через тот же integer-маппинг.
+23. **WASM занят — WS молчит.** `g_Net_Connect` / скачивание карты крутятся
+    в Pascal и не возвращаются в JS event loop. Приём датаграмм — только
+    **синхронный** `XMLHttpRequest` на `/net/recv?wait=`. `responseType =
+    arraybuffer` на sync XHR в Chrome запрещён: `overrideMimeType` +
+    `responseText` → байты. `ProcessLoading` обязан `sys_Delay`, иначе
+    коннект долбит релей тысячами GET в секунду.
+24. **Vercel ≠ UDP.** Релей — долгий Node-процесс. В Grok-превью он на
+    том же `:8080`. На опубликованной ссылке задайте `VITE_UDP_RELAY`.
 
 ---
 
@@ -987,7 +1030,7 @@ t.setKeys([]);
 | Подсистема | Статус | Почему |
 |------------|--------|--------|
 | Звук (FMOD / OpenAL / SDL_mixer) | заменён `USE_WEBSOUND` | нативные `.so`; Web Audio играет WAV/OGG/MP3/XM. MIDI (`MThd`) молчит |
-| Сеть ENet | заглушки всех `enet_*` (макрос + тела в сабмодуле) | нет UDP из браузера без прокси; одиночная кампания работает |
+| Сеть ENet | JS ENet 1.3 + UDP-релей | браузер без UDP; клиент совместим с нативными серверами. Хост/LAN нет |
 | Holmes (in-game editor UI) | выключен | тянет SDL + FlexUI |
 | miniupnpc | выключен | нативный код |
 | FBO / bloom | `--no-fbo` | достаточно отрисовки в backbuffer канваса |

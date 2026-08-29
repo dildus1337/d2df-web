@@ -1,0 +1,10 @@
+# Apply inside vendor/Doom2D-Forever (latin-1).
+# ProcessLoading: yield so WASM busy-loops can HTTP-poll the UDP relay.
+--- a/src/game/g_window.pas
++++ b/src/game/g_window.pas
+   if NetMode = NET_SERVER
+     then g_Net_Host_Update();
++{$IFDEF USE_WEB}
++  sys_Delay(16);
++{$ENDIF}
+ end;

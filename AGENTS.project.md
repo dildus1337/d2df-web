@@ -10,11 +10,12 @@ turn as any user-visible or engine/host change** — do not wait to be asked.
 
 | File | What goes there |
 |------|-----------------|
-| [WEB-PORT.md](WEB-PORT.md) | How the port works and how to repeat it: architecture, Pascal patches, JS host, WASI, GLES1/textures, WebAudio/jsxm, ENet stubs, pitfalls, checklist. |
+| [WEB-PORT.md](WEB-PORT.md) | How the port works and how to repeat it: architecture, Pascal patches, JS host, WASI, GLES1/textures, WebAudio/jsxm, ENet/UDP-relay, pitfalls, checklist. |
 | [changelog.md](changelog.md) | User-facing history (Keep a Changelog). New work → `## Unreleased`; after a commit to `main`, move the entry under a dated heading with the commit hash. |
 
 Triggers (non-exhaustive): sound, music, textures, GL/WebGL, WASI/FS, input,
-wasm build flags, autoplay, production-vs-preview diffs, new pitfalls.
+wasm build flags, autoplay, production-vs-preview diffs, multiplayer, ENet,
+UDP relay, new pitfalls.
 
 Skip the docs only for pure chore (format, comments, gitignore of build junk).
 
