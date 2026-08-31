@@ -45,6 +45,7 @@ const DEFAULT_PORT = Number(process.env.UDP_RELAY_PORT || 8088);
  *   queue: { host: number, port: number, data: Buffer }[],
  *   waiters: ((ok: boolean) => void)[],
  *   lastUse: number,
+ *   httpPolls: number,
  * }} Session
  */
 
@@ -86,18 +87,19 @@ export function createRelay() {
   }
 
   function enqueue(sess, host, port, data) {
+    const ws = sess.ws;
+    if (ws && ws.readyState === 1 && sess.httpPolls === 0) {
+      try {
+        ws.send(encodeRecv(host, port, data), { binary: true });
+        return;
+      } catch {
+        sess.ws = null;
+      }
+    }
     if (sess.queue.length >= MAX_QUEUE) sess.queue.shift();
     sess.queue.push({ host, port, data });
     const w = sess.waiters.shift();
     if (w) w(true);
-    const ws = sess.ws;
-    if (ws && ws.readyState === 1) {
-      try {
-        ws.send(encodeRecv(host, port, data), { binary: true });
-      } catch {
-        /* ignore */
-      }
-    }
   }
 
   function createSession() {
@@ -105,7 +107,7 @@ export function createRelay() {
     const id = nextId++;
     const sock = dgram.createSocket("udp4");
     /** @type {Session} */
-    const sess = { id, sock, queue: [], waiters: [], lastUse: Date.now(), ws: null };
+    const sess = { id, sock, queue: [], waiters: [], lastUse: Date.now(), httpPolls: 0, ws: null };
     sock.on("message", (msg, rinfo) => {
       const parts = rinfo.address.split(".").map((x) => Number(x));
       const host =
@@ -290,10 +292,15 @@ export function createRelay() {
         return true;
       }
       const wait = Math.max(0, Math.min(1000, Number(url.searchParams.get("wait") || 0)));
-      await waitRecv(sess, wait);
-      const buf = drainQueue(sess);
-      res.setHeader("content-type", "application/octet-stream");
-      res.end(buf);
+      sess.httpPolls++;
+      try {
+        await waitRecv(sess, wait);
+        const buf = drainQueue(sess);
+        res.setHeader("content-type", "application/octet-stream");
+        res.end(buf);
+      } finally {
+        sess.httpPolls--;
+      }
       return true;
     }
 

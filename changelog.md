@@ -8,6 +8,20 @@
 
 ## Unreleased
 
+### Исправлено — повторная доставка пакетов при блокирующем poll
+
+- Во время handshake и загрузки карты браузер не обрабатывает callbacks WS,
+  поэтому relay выбирает один транспорт: активный WS или HTTP-очередь, без
+  копии одного пакета в обоих каналах.
+- Перед `recv(wait>0)` WS временно отсоединяется, чтобы ответ забирался из
+  HTTP-очереди; после poll соединение восстанавливается.
+- Masterserver больше не создаёт WS в blocking-режиме: WS включается только
+  при `host_service(0)` в игровом rAF-цикле, без повторных закрытий при каждом
+  опросе списка.
+- ENet CONNECT к masterserver отправляется без optional `sent-time` header:
+  сервер отвечает на такой initial handshake, но игнорирует CONNECT с этим
+  флагом.
+
 ### Исправлено — повторный фатал WAD на Smolensk DM
 
 - Скрин с Server List + «Your WAD is different» + «Could not connect to

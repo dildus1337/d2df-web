@@ -148,7 +148,6 @@ export class RelayDatagramSocket {
       if (!r?.id) return false;
       this.id = r.id | 0;
       this.stats.open = true;
-      this.attachWs();
       return true;
     } catch (err) {
       this.stats.lastError = String(err);
@@ -193,6 +192,10 @@ export class RelayDatagramSocket {
     }
   }
 
+  enableWs() {
+    if (!this.ws && this.id) this.attachWs();
+  }
+
   close() {
     const ws = this.ws;
     this.ws = null;
@@ -223,6 +226,7 @@ export class RelayDatagramSocket {
 
   send(host: number, port: number, payload: Uint8Array): number {
     if (!this.id && !this.open()) return -1;
+    if (this.allowWsSend) this.enableWs();
     const frame = encodeSend(host >>> 0, port & 0xffff, payload);
     const ws = this.ws;
     // WS.send is not flushed while sync XHR holds the JS thread (connect /

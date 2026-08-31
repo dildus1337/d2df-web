@@ -442,7 +442,17 @@ HTTP: `POST /net/open`, `POST /net/send/:id`, `GET /net/recv/:id?wait=ms`,
 `GET /net/resolve?host=`, `POST /net/close/:id`. WS `/net/udp?id=` — приём
 в rAF и **send в игре** (после OPEN). Пока сокет CONNECTING, send падает
 в HTTP: Pascal в `g_Net_Connect` / скачивании карты не отдаёт event loop.
-WS close не убивает HTTP-сессию.
+Masterserver и загрузка карты используют только HTTP long-poll: WS не
+создаётся в blocking-режиме и не конкурирует с sync XHR. WS подключается при
+переходе ENet в игровой rAF-цикл (`timeout=0`). Relay доставляет пакет только
+в активный WS, а в HTTP-очередь кладёт его только при недоступном WS или
+активном HTTP-poll, поэтому один пакет не дублируется между транспортами.
+Закрытие WS не убивает HTTP-сессию.
+
+**CONNECT без sent-time.** ENet допускает необязательный timestamp в заголовке,
+но D2DF masterserver отвечает только на initial CONNECT без этого флага.
+`flushPeer()` поэтому убирает `HDR_SENT_TIME` для состояния CONNECTING и
+возвращает его после handshake.
 
 Dev: Vite-плагин [scripts/udp-relay-plugin.mjs](scripts/udp-relay-plugin.mjs)
 вешает релей на `:8080`. Прод (Vercel): serverless UDP не умеет, запускайте
@@ -997,6 +1007,34 @@ t.setKeys([]);
 движок читает свой `InputBuffer`, а не DOM.
 
 На MAP01 спавн `x≈64`. A упирается в левую стену (`x≈1`). D бежит вправо.
+
+---
+
+### Шаг 8.1. Проверка masterserver в браузере
+
+Для Chromium в Ubuntu 24.04 нужны runtime-библиотеки:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 \
+  libdrm2 libgbm1 libgtk-3-0t64 libnspr4 libnss3 libx11-xcb1 \
+  libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libxshmfence1 libasound2t64
+```
+
+Запустите приложение штатным `startup.sh`, затем выполните в игре путь:
+`Esc` → `End Game` → `Yes` → `Multiplayer` → `Join Game` → `Server List`.
+После нажатия `Server List` дождитесь ответа мастера.
+
+Проверить результат можно в DevTools:
+
+```js
+window.__d2df.net()
+window.__d2df.logs().slice(-30)
+```
+
+Успешный запрос имеет `hosts: 1`, `datagrams > 0`, `recv > 0` и
+`lastError: ""`. Лог содержит `CON: NET: Fetching server list...`.
+Проверка 31 августа 2026 получила `events: 4`, `datagrams: 13`, `recv: 7`.
 
 ---
 

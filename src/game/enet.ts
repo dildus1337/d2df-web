@@ -436,7 +436,10 @@ export class ENetBridge {
   private flushPeer(host: Host, peer: Peer) {
     if (peer.state === STATE.DISCONNECTED || peer.state === STATE.ZOMBIE) return;
     const t = host.time;
-    const useTime = true;
+    // ENet CONNECT packets are sent without the optional header timestamp.
+    // The D2DF master rejects CONNECT when this flag is present; regular
+    // connected traffic keeps the timestamp for RTT/ACK processing.
+    const useTime = peer.state !== STATE.CONNECTING;
     const batch: OutCmd[] = [];
     let size = 4;
     const mtu = peer.mtu || DEFAULT_MTU;
@@ -903,6 +906,7 @@ export class ENetBridge {
         // timeout=0 is the rAF game loop — WS send is safe.
         // timeout>0 is a blocking Pascal poll — HTTP only (WS won't flush).
         h.sock.allowWsSend = (timeout >>> 0) === 0;
+        if (h.sock.allowWsSend) h.sock.enableWs();
         const ev = this.serviceOnce(h, timeout >>> 0);
         if (!ev) {
           this.writeI32(kindOut, EV_NONE);
