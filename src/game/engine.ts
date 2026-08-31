@@ -41,9 +41,30 @@ declare global {
       lastError?: () => string;
       lastCalls?: () => string[];
       running?: () => boolean;
+      ai?: D2DFAgentBridge;
     };
   }
 }
+
+export type D2DFAgentSnapshot = {
+  running: boolean;
+  player: { x: number; velX: number };
+  input: { held: string[] };
+  network: ReturnType<ENetBridge["snapshot"]>;
+  logs: string[];
+  lastError: string;
+};
+
+export type D2DFAgentBridge = {
+  snapshot: (logLimit?: number) => D2DFAgentSnapshot;
+  observe: (logLimit?: number) => string;
+  press: (code: string) => boolean;
+  release: (code: string) => boolean;
+  tap: (code: string, holdMs?: number) => Promise<boolean>;
+  type: (text: string) => number;
+  chat: (text: string) => number;
+  teamChat: (text: string) => number;
+};
 
 const GAME_ARGS = [
   "Doom2DF",
@@ -89,6 +110,7 @@ export class Doom2DFEngine {
   private running = false;
   private held = new Set<string>();
   private injected: string[] = [];
+  private agentHeld = new Set<string>();
   private keyDown: (e: KeyboardEvent) => void;
   private keyUp: (e: KeyboardEvent) => void;
   private blur: () => void;
@@ -226,7 +248,10 @@ export class Doom2DFEngine {
                 chars.push(h[i]);
                 i++;
               }
-              console.info("[d2df]", new TextDecoder("latin1").decode(Uint8Array.from(chars)));
+              const line = new TextDecoder("latin1").decode(Uint8Array.from(chars));
+              this.wasi.logs.push("[web] " + line);
+              while (this.wasi.logs.length > 400) this.wasi.logs.shift();
+              console.info("[d2df]", line);
             } catch {
               /* ignore */
             }
@@ -292,6 +317,7 @@ export class Doom2DFEngine {
     };
     this.raf = requestAnimationFrame(loop);
     this.installProbe();
+    const ai = this.installAgentBridge();
     window.__d2df = {
       logs: () => this.wasi.logs.slice(),
       draws: () => this.gles.drawCalls,
@@ -302,6 +328,7 @@ export class Doom2DFEngine {
       lastError: () => (this as unknown as { lastTickError?: string }).lastTickError ?? "",
       lastCalls: () => ((this as unknown as { lastCalls?: string[] }).lastCalls ?? []).slice(-24),
       running: () => this.running,
+      ai,
     };
   }
 
@@ -310,6 +337,7 @@ export class Doom2DFEngine {
     cancelAnimationFrame(this.raf);
     this.unbindInput();
     if (typeof window !== "undefined" && window.__controlsTest) delete window.__controlsTest;
+    if (typeof window !== "undefined" && window.__d2df) delete window.__d2df.ai;
   }
 
   resize(w: number, h: number) {
@@ -329,6 +357,79 @@ export class Doom2DFEngine {
     this.exp.D2DF_Key(ik, down ? 1 : 0);
   }
 
+  private typeText(text: string): number {
+    const input = text.slice(0, 240);
+    let count = 0;
+    for (const ch of input) {
+      const code = ch.charCodeAt(0);
+      if (code > 0 && code < 256) {
+        this.exp?.D2DF_Char(code);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private installAgentBridge(): D2DFAgentBridge {
+    const snapshot = (logLimit = 12): D2DFAgentSnapshot => ({
+      running: this.running,
+      player: {
+        x: this.exp?.D2DF_PlayerX() ?? 0,
+        velX: this.exp?.D2DF_PlayerVelX() ?? 0,
+      },
+      input: { held: [...this.held, ...this.agentHeld].filter((code, i, all) => all.indexOf(code) === i) },
+      network: this.enet.snapshot(),
+      logs: this.wasi.logs.slice(-Math.max(0, Math.min(40, logLimit))),
+      lastError: (this as unknown as { lastTickError?: string }).lastTickError ?? "",
+    });
+    const observe = (logLimit = 12) => {
+      const state = snapshot(logLimit);
+      return [
+        `running=${state.running}`,
+        `player.x=${Math.round(state.player.x)} player.velX=${Math.round(state.player.velX)}`,
+        `held=${state.input.held.join(",") || "none"}`,
+        `net hosts=${state.network.hosts} events=${state.network.events} datagrams=${state.network.datagrams}`,
+        `net channelCount=${state.network.channelCount} lastSendCh=${state.network.lastSendCh} lastSendOk=${state.network.lastSendOk}`,
+        `error=${state.lastError || "none"}`,
+        ...state.logs.map((line) => `log=${line}`),
+      ].join("\n");
+    };
+    const press = (code: string) => {
+      if (!codeToIk(code)) return false;
+      this.agentHeld.add(code);
+      this.press(code, true);
+      return true;
+    };
+    const release = (code: string) => {
+      if (!codeToIk(code)) return false;
+      this.agentHeld.delete(code);
+      this.press(code, false);
+      return true;
+    };
+    const tap = async (code: string, holdMs = 80) => {
+      if (!press(code)) return false;
+      await new Promise((resolve) => window.setTimeout(resolve, Math.max(0, Math.min(2000, holdMs))));
+      release(code);
+      return true;
+    };
+    const type = (text: string) => this.typeText(text);
+    const chat = (text: string) => {
+      if (!press("KeyT")) return 0;
+      release("KeyT");
+      const count = type(text);
+      this.char("\r");
+      return count;
+    };
+    const teamChat = (text: string) => {
+      if (!press("KeyY")) return 0;
+      release("KeyY");
+      const count = type(text);
+      this.char("\r");
+      return count;
+    };
+    return { snapshot, observe, press, release, tap, type, chat, teamChat };
+  }
+
   private char(ch: string) {
     if (!this.exp) return;
     const c = ch.charCodeAt(0);
@@ -342,6 +443,11 @@ export class Doom2DFEngine {
       const ik = codeToIk(c);
       if (ik) this.exp.D2DF_Key(ik, 0);
     }
+    for (const c of this.agentHeld) {
+      const ik = codeToIk(c);
+      if (ik) this.exp.D2DF_Key(ik, 0);
+    }
+    this.agentHeld.clear();
     this.injected = [];
   }
 

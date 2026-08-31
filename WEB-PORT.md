@@ -1008,6 +1008,15 @@ t.setKeys([]);
 
 На MAP01 спавн `x≈64`. A упирается в левую стену (`x≈1`). D бежит вправо.
 
+Для LLM-агентов поверх этого же клиента доступен компактный bridge
+`window.__d2df.ai`: `observe()` возвращает текстовое состояние, `snapshot()` —
+структуру, `press/release/tap()` управляют реальными `D2DF_Key`, а `chat()` и
+`teamChat()` вводят сообщение через игровые бинды T/Y и `D2DF_Char`. Наблюдение
+предпочтительно текстовое, screenshot нужен только для меню или геометрии.
+Reusable-инструкции находятся в
+[.github/skills/d2df-agent-play/SKILL.md](.github/skills/d2df-agent-play/SKILL.md)
+и [.github/agents/d2df-player.agent.md](.github/agents/d2df-player.agent.md).
+
 ---
 
 ### Шаг 8.1. Проверка masterserver в браузере
